@@ -13,7 +13,7 @@
     "stage": "node scripts/stage.mjs",
     "start": "node scripts/stage.mjs && electron-builder install-app-deps && electron stage",
     "dist": "node scripts/stage.mjs && electron-builder --publish never",
-    "release": "node scripts/stage.mjs && electron-builder --publish always -c.publish.provider=github -c.publish.releaseType=draft",
+    "release": "node scripts/stage.mjs && electron-builder --publish always",
     "typecheck": "tsc -p ."
   },
   "devDependencies": {

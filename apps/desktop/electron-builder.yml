@@ -51,5 +51,9 @@ nsis:
   allowToChangeInstallationDirectory: true
   createDesktopShortcut: true
 
-# Publishing (GitHub draft release) is set on the command line by the `release` script, used by CI.
-publish: null
+# Used by `pnpm --filter @specloop/desktop release` (CI, on a version tag): installers go to a draft release.
+publish:
+  provider: github
+  owner: RaylaPetal
+  repo: specloop
+  releaseType: draft

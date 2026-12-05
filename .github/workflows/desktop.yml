@@ -19,7 +19,7 @@ jobs:
         include:
           - os: ubuntu-22.04 # older glibc, so the AppImage runs on more distros
           - os: macos-latest # Apple silicon
-          - os: windows-latest
+          - os: windows-2022 # Visual Studio 2022, which node-gyp knows, for the native SQLite module
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
@@ -31,7 +31,8 @@ jobs:
           node-version: 24
           cache: pnpm
 
-      - run: pnpm install --frozen-lockfile
+      # Native builds are only needed for the tests (Linux); the app rebuilds them for Electron when packaging.
+      - run: pnpm install --frozen-lockfile ${{ runner.os != 'Linux' && '--ignore-scripts' || '' }}
 
       - name: Tests
         if: runner.os == 'Linux'
