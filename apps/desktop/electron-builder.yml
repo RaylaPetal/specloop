@@ -1,0 +1,55 @@
+# Packages apps/desktop/stage (made by scripts/stage.mjs) into installers under apps/desktop/release.
+# Each platform is built on that platform (the agent SDKs install only the current platform's binaries);
+# .github/workflows/desktop.yml does all of them from a version tag.
+appId: dev.specloop.app
+productName: Specloop
+copyright: Copyright © 2026 Specloop
+directories:
+  app: stage
+  output: release
+  buildResources: build
+# The agent SDKs start their bundled Claude Code / Codex executables from their package folder; executables can't
+# be started from inside an asar archive, so the app ships as plain files.
+asar: false
+npmRebuild: true
+files:
+  - "**/*"
+  - "!**/*.map"
+  - "!**/{README,CHANGELOG,HISTORY}.md"
+artifactName: "${productName}-${version}-${os}-${arch}.${ext}"
+
+linux:
+  target: [AppImage, deb]
+  category: Development
+  synopsis: Spec-driven AI development on your own repos
+  description: Specloop drives Claude and Codex from a proposal to locked acceptance tests and reviewed code, on a branch of your repository.
+  icon: build/icon.png
+  executableName: specloop
+  syncDesktopName: true
+  desktop:
+    entry:
+      StartupWMClass: Specloop
+deb:
+  depends: [git]
+
+mac:
+  target: [dmg, zip]
+  category: public.app-category.developer-tools
+  icon: build/icon.png
+  hardenedRuntime: true
+  # Signed when CSC_LINK is set and notarized when APPLE_ID / APPLE_APP_SPECIFIC_PASSWORD / APPLE_TEAM_ID are
+  # (see .github/workflows/desktop.yml); otherwise the build is only ad-hoc signed.
+dmg:
+  title: Specloop ${version}
+
+win:
+  target: [nsis]
+  icon: build/icon.png
+nsis:
+  oneClick: false
+  perMachine: false
+  allowToChangeInstallationDirectory: true
+  createDesktopShortcut: true
+
+# Publishing (GitHub draft release) is set on the command line by the `release` script, used by CI.
+publish: null

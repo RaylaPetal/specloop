@@ -68,6 +68,67 @@ test("respects maxLength without trailing dash", () => {
 });
 `;
 
+const PROPOSAL = `## Why
+Titles are used in URLs but nothing normalizes them.
+
+## What Changes
+- Add \`slugify(text, { maxLength })\` in \`src/slugify.js\`.
+
+## Capabilities
+### New Capabilities
+- \`slugify\`: turn arbitrary titles into URL-safe ASCII slugs
+
+### Modified Capabilities
+
+## Impact
+- New module \`src/slugify.js\`, no breaking changes.
+`;
+
+const SPEC = `## ADDED Requirements
+
+### Requirement: URL-safe slugs
+The system SHALL turn text into lowercase ASCII slugs whose words are joined by single dashes, with accents removed and no leading or trailing dashes.
+
+#### Scenario: Words are joined
+- **WHEN** slugify is called with "Hello World"
+- **THEN** it returns "hello-world"
+
+#### Scenario: Accents are stripped
+- **WHEN** slugify is called with "Ação Rápida"
+- **THEN** it returns "acao-rapida"
+
+### Requirement: Maximum length
+The system SHALL cut slugs to \`maxLength\` characters without leaving a trailing dash.
+
+#### Scenario: Truncation
+- **WHEN** slugify is called with "one two three" and maxLength 8
+- **THEN** it returns "one-two"
+`;
+
+const EXPLORATION = `## Context
+\`src/cli.js\` builds URLs from raw titles; nothing slugifies them yet. README.md promises URL-safe ASCII slugs.
+
+## Findings
+- No runtime dependencies today.
+- Unicode titles reach the CLI, so accents must be handled.
+
+## Approaches
+1. **Hand-written helper**: NFKD normalize, strip combining marks, collapse separators. No dependency.
+2. **slugify package**: broader script coverage, but the first runtime dependency.
+
+## Recommendation
+Hand-written helper with a \`maxLength\` option.
+
+## Open questions
+- Default \`maxLength\`? Assumed 80, the DB column size.
+`;
+
+const TASKS = `## 1. Slugify
+
+- [ ] 1.1 Implement slugify (verify: separator, accent and trim tests pass)
+- [ ] 1.2 Support maxLength (verify: truncation test passes)
+`;
+
 const decision = (question: string, d: string, rationale: string, confidence: number) => ({
   question,
   decision: d,
@@ -91,11 +152,29 @@ export const fakeAdapter: AgentAdapter = {
     let output: unknown;
 
     switch (req.phase) {
+      case "explore":
+        await step("tool", "Grep", "slug");
+        await step("tool", "Read", "src/cli.js");
+        await step("thinking", "Thinking", "Nothing slugifies today. Two options: a hand-written helper or a dependency.");
+        await put(cwd, `${dir}/exploration.md`, EXPLORATION);
+        await step("file", "Write", `${dir}/exploration.md`);
+        output = {
+          summary: "No slug helper exists; a small pure function fits the repo best.",
+          findings: ["src/cli.js passes raw titles that need slugs", "README promises URL-safe ASCII slugs", "No runtime dependencies today"],
+          approaches: [
+            { name: "Hand-written helper", summary: "NFKD normalize, strip marks, collapse separators", tradeoffs: "No dependency; we own the edge cases" },
+            { name: "slugify package", summary: "Add the npm package", tradeoffs: "Covers more scripts; first runtime dependency" },
+          ],
+          recommendation: "Hand-written helper with a maxLength option.",
+          openQuestions: ["Default maxLength? (assumed 80, the DB column size)"],
+          decisions: [],
+        };
+        break;
       case "propose":
         await step("tool", "Glob", "**/*.js");
         await step("tool", "Read", "package.json");
         await step("thinking", "Thinking", "No existing slug helper. README promises URL-safe slugs; the CLI calls a missing util.");
-        await put(cwd, `${dir}/proposal.md`, `# Proposal: ${meta.changeSlug}\n\n## Why\nTitles are used in URLs but nothing normalizes them.\n\n## What changes\n- Add \`slugify(text, { maxLength })\` in \`src/slugify.js\`.\n\n## Impact\n- New module, no breaking changes.\n`);
+        await put(cwd, `${dir}/proposal.md`, PROPOSAL);
         await step("file", "Write", `${dir}/proposal.md`);
         output = {
           summary: "Add a slugify utility for URL-safe identifiers.",
@@ -108,7 +187,9 @@ export const fakeAdapter: AgentAdapter = {
         break;
       case "design":
         await step("tool", "Read", `${dir}/proposal.md`);
-        await put(cwd, `${dir}/design.md`, `# Design\n\nNFKD normalize → strip combining marks → lowercase → collapse non-alphanumerics to \`-\` → trim → cap length.\n`);
+        await put(cwd, `${dir}/specs/slugify/spec.md`, SPEC);
+        await step("file", "Write", `${dir}/specs/slugify/spec.md`);
+        await put(cwd, `${dir}/design.md`, `## Context\nNo slug helper exists; see proposal.md.\n\n## Decisions\nNFKD normalize → strip combining marks → lowercase → collapse non-alphanumerics to \`-\` → trim → cap length. Pure function, no dependencies.\n`);
         await step("file", "Write", `${dir}/design.md`);
         output = {
           summary: "Pure function, no dependencies.",
@@ -116,12 +197,12 @@ export const fakeAdapter: AgentAdapter = {
         };
         break;
       case "tasks":
-        await put(cwd, `${dir}/tasks.md`, `# Tasks\n\n- [ ] T1 Implement slugify\n- [ ] T2 Support maxLength\n`);
+        await put(cwd, `${dir}/tasks.md`, TASKS);
         await step("file", "Write", `${dir}/tasks.md`);
         output = {
           tasks: [
-            { id: "T1", title: "Implement slugify", acceptanceCriteria: ["lowercase + dashes", "strip accents", "collapse separators", "trim separators"] },
-            { id: "T2", title: "Support maxLength", acceptanceCriteria: ["no trailing dash after truncation"] },
+            { id: "1.1", title: "Implement slugify", acceptanceCriteria: ["lowercase + dashes", "strip accents", "collapse separators", "trim separators"] },
+            { id: "1.2", title: "Support maxLength", acceptanceCriteria: ["no trailing dash after truncation"] },
           ],
           decisions: [],
         };
@@ -153,9 +234,11 @@ export const fakeAdapter: AgentAdapter = {
           await step("thinking", "Thinking", "Collapse runs with [^a-z0-9]+ and trim; re-trim after truncation.");
           await put(cwd, "src/slugify.js", FIXED);
           await step("file", "Edit", "src/slugify.js");
+          await put(cwd, `${dir}/tasks.md`, TASKS.replace(/- \[ \]/g, "- [x]"));
+          await step("file", "Edit", `${dir}/tasks.md`);
         }
         await step("command", "$ node --test test/", "ran locally");
-        output = { summary: `Implementation attempt ${meta.iteration}`, filesChanged: ["src/slugify.js"], tasksCompleted: ["T1", "T2"], decisions: [] };
+        output = { summary: `Implementation attempt ${meta.iteration}`, filesChanged: ["src/slugify.js"], tasksCompleted: ["1.1", "1.2"], decisions: [] };
         break;
       }
       case "review":

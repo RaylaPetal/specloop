@@ -1,7 +1,9 @@
-import { query, type SDKMessage } from "@anthropic-ai/claude-agent-sdk";
+import { query, type HookCallback, type HookJSONOutput, type SDKMessage } from "@anthropic-ai/claude-agent-sdk";
+import { spawn } from "node:child_process";
 import { existsSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
+import { sessionTools } from "../tools.js";
 import { AgentError, clip, extractJson, type AgentAdapter, type AgentRunRequest, type AgentRunResult } from "./types.js";
 
 function summarizeToolInput(name: string, input: Record<string, unknown>): string {
@@ -30,6 +32,31 @@ function summarizeToolInput(name: string, input: Record<string, unknown>): strin
   }
 }
 
+/**
+ * PreToolUse hook that asks `rtk hook claude` how to rewrite a Bash command (e.g. `git status` → `rtk git status`).
+ * Equivalent to rtk's own Claude Code hook, but scoped to Specloop sessions. Any failure leaves the command as is.
+ */
+const rtkHook: HookCallback = (input, _id, { signal }) =>
+  new Promise<HookJSONOutput>((resolve) => {
+    const child = spawn("rtk", ["hook", "claude"], { stdio: ["pipe", "pipe", "ignore"], signal });
+    let out = "";
+    child.stdout.on("data", (d) => (out += d));
+    child.on("error", () => resolve({}));
+    child.on("close", (code) => {
+      if (code !== 0 || !out.trim()) return resolve({});
+      try {
+        const parsed = JSON.parse(out) as HookJSONOutput & { hookSpecificOutput?: { updatedInput?: unknown } };
+        if (!parsed.hookSpecificOutput?.updatedInput) return resolve({});
+        resolve({ hookSpecificOutput: { ...(parsed.hookSpecificOutput as object), hookEventName: "PreToolUse", permissionDecision: "allow" } } as HookJSONOutput);
+      } catch {
+        resolve({});
+      }
+    });
+    child.stdin.end(JSON.stringify(input));
+  });
+
+const COSTLY_TOOLS = ["WebSearch", "WebFetch", "NotebookEdit", "Task", "Agent"];
+
 export const claudeAdapter: AgentAdapter = {
   kind: "claude",
 
@@ -45,23 +72,28 @@ export const claudeAdapter: AgentAdapter = {
     const abortController = new AbortController();
     req.signal.addEventListener("abort", () => abortController.abort(), { once: true });
 
+    const tools = await sessionTools(req.cwd, req.phase);
     const q = query({
       prompt: req.prompt,
       options: {
+        mcpServers: Object.fromEntries(Object.entries(tools.mcpServers).map(([k, v]) => [k, { type: "stdio" as const, ...v }])),
+        hooks: tools.rtk ? { PreToolUse: [{ matcher: "Bash", hooks: [rtkHook], timeout: 10 }] } : undefined,
         cwd: req.cwd,
         additionalDirectories: req.additionalDirectories,
         model: req.config.model || undefined,
         effort: req.config.effort,
         maxTurns: req.config.maxTurns ?? undefined,
         maxBudgetUsd: req.config.budgetUsd ?? undefined,
-        systemPrompt: { type: "preset", preset: "claude_code", append: req.systemPrompt },
+        systemPrompt: { type: "preset", preset: "claude_code", append: req.systemPrompt + tools.instructions },
         // Load the repo's CLAUDE.md / project settings so agents follow house rules.
         settingSources: ["project"],
         outputFormat: { type: "json_schema", schema: req.outputSchema },
         // Unattended: no human to approve tool calls. Worktree isolation is the safety boundary.
         permissionMode: "bypassPermissions",
         allowDangerouslySkipPermissions: true,
-        disallowedTools: req.readOnly ? ["Write", "Edit", "NotebookEdit"] : [],
+        // Every tool definition is resent on every turn. Web tools and subagents cost a lot and Context7 covers docs.
+        disallowedTools: [...COSTLY_TOOLS, ...(req.readOnly ? ["Write", "Edit", "MultiEdit"] : [])],
+        resume: req.resumeSessionId || undefined,
         abortController,
       },
     });

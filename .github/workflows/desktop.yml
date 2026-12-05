@@ -1,0 +1,84 @@
+# Builds the Specloop desktop app on each platform.
+# - Push a tag like v0.2.0: builds everything and attaches the installers to a draft GitHub release.
+# - Run it by hand (Actions → Desktop app → Run workflow): builds everything and uploads the installers as artifacts.
+name: Desktop app
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-22.04 # older glibc, so the AppImage runs on more distros
+          - os: macos-latest # Apple silicon
+          - os: windows-latest
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: pnpm/action-setup@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: pnpm
+
+      - run: pnpm install --frozen-lockfile
+
+      - name: Tests
+        if: runner.os == 'Linux'
+        run: |
+          git config --global user.name ci
+          git config --global user.email ci@localhost
+          npm install -g @fission-ai/openspec@latest
+          pnpm test
+
+      - name: Set the app version from the tag
+        if: github.ref_type == 'tag'
+        shell: bash
+        run: |
+          cd apps/desktop
+          npm pkg set version="${GITHUB_REF_NAME#v}"
+
+      - name: Build installers
+        shell: bash
+        run: pnpm --filter @specloop/desktop ${{ github.ref_type == 'tag' && 'release' || 'dist' }}
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          # Optional code signing; builds unsigned when these secrets are absent.
+          # macOS: Developer ID certificate (.p12, base64) and notarization credentials.
+          CSC_LINK: ${{ secrets.MAC_CSC_LINK }}
+          CSC_KEY_PASSWORD: ${{ secrets.MAC_CSC_KEY_PASSWORD }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_APP_SPECIFIC_PASSWORD: ${{ secrets.APPLE_APP_SPECIFIC_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          # Windows: code signing certificate (.pfx, base64).
+          WIN_CSC_LINK: ${{ secrets.WIN_CSC_LINK }}
+          WIN_CSC_KEY_PASSWORD: ${{ secrets.WIN_CSC_KEY_PASSWORD }}
+
+      - name: Smoke test (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update && sudo apt-get install -y xvfb
+          SPECLOOP_SMOKE_TEST=1 xvfb-run -a apps/desktop/release/linux-unpacked/specloop --no-sandbox --user-data-dir="$RUNNER_TEMP/specloop" | tee smoke.log
+          grep -q '"ui":true' smoke.log && grep -q '"db":true' smoke.log
+
+      - uses: actions/upload-artifact@v4
+        if: github.ref_type != 'tag'
+        with:
+          name: specloop-${{ matrix.os }}
+          path: |
+            apps/desktop/release/*.AppImage
+            apps/desktop/release/*.deb
+            apps/desktop/release/*.dmg
+            apps/desktop/release/*.zip
+            apps/desktop/release/*.exe
+          if-no-files-found: error

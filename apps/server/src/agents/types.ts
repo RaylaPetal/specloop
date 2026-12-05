@@ -17,6 +17,8 @@ export interface AgentRunRequest {
   /** Strict JSON schema the final answer must match. */
   outputSchema: Record<string, unknown>;
   config: AgentConfig;
+  /** Continue this agent session (same agent and model) instead of starting fresh. */
+  resumeSessionId?: string;
   /** Reviewer runs read-only. */
   readOnly: boolean;
   signal: AbortSignal;

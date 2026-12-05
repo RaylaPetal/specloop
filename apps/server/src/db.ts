@@ -3,7 +3,7 @@ import { drizzle } from "drizzle-orm/better-sqlite3";
 import { sqliteTable, text, integer, real } from "drizzle-orm/sqlite-core";
 import { mkdirSync } from "node:fs";
 import { join } from "node:path";
-import type { PipelineConfig, TestCaseResult } from "@specloop/shared";
+import type { PipelineConfig, ProjectSetup, TestCaseResult } from "@specloop/shared";
 import { DATA_DIR } from "./paths.js";
 
 export const projects = sqliteTable("projects", {
@@ -17,6 +17,7 @@ export const projects = sqliteTable("projects", {
   extraRepos: text("extra_repos", { mode: "json" }).$type<string[]>().notNull(),
   notes: text("notes").notNull().default(""),
   pipeline: text("pipeline", { mode: "json" }).$type<PipelineConfig | null>(),
+  setup: text("setup", { mode: "json" }).$type<ProjectSetup | null>(),
   createdAt: integer("created_at").notNull(),
 });
 
@@ -37,6 +38,9 @@ export const changes = sqliteTable("changes", {
   tokensIn: integer("tokens_in").notNull().default(0),
   tokensOut: integer("tokens_out").notNull().default(0),
   error: text("error").notNull().default(""),
+  prUrl: text("pr_url").notNull().default(""),
+  explore: integer("explore", { mode: "boolean" }).notNull().default(false),
+  appliedCommit: text("applied_commit").notNull().default(""),
   pipeline: text("pipeline", { mode: "json" }).$type<PipelineConfig>().notNull(),
   /** Internal engine state: locked test hashes, stall counters, review feedback… */
   state: text("state", { mode: "json" }).$type<EngineState>().notNull(),
@@ -54,6 +58,15 @@ export interface EngineState {
   escalated: boolean;
   feedback: string;
   tasksApproved: boolean;
+  /** Commit that ran `openspec archive`; reverted if the change is rerun. */
+  archiveCommit: string;
+  /** The maintainer's answers to the exploration, given when continuing to the proposal. */
+  exploreNotes: string;
+  proposalApproved: boolean;
+  /** The maintainer's instruction given with "Rerun from"; every phase of that rerun sees it. */
+  instruction: string;
+  /** Spend already allowed past the cost cap (resuming after the cap raises it by another cap). */
+  costCapBase: number;
 }
 
 export const emptyState = (): EngineState => ({
@@ -66,6 +79,11 @@ export const emptyState = (): EngineState => ({
   escalated: false,
   feedback: "",
   tasksApproved: false,
+  archiveCommit: "",
+  exploreNotes: "",
+  proposalApproved: false,
+  instruction: "",
+  costCapBase: 0,
 });
 
 export const phaseRuns = sqliteTable("phase_runs", {
@@ -133,13 +151,13 @@ const DDL = `
 CREATE TABLE IF NOT EXISTS projects (
   id TEXT PRIMARY KEY, name TEXT NOT NULL, repo_path TEXT NOT NULL, base_branch TEXT NOT NULL,
   setup_command TEXT NOT NULL DEFAULT '', test_command TEXT NOT NULL DEFAULT '', junit_path TEXT NOT NULL DEFAULT '',
-  extra_repos TEXT NOT NULL DEFAULT '[]', notes TEXT NOT NULL DEFAULT '', pipeline TEXT, created_at INTEGER NOT NULL);
+  extra_repos TEXT NOT NULL DEFAULT '[]', notes TEXT NOT NULL DEFAULT '', pipeline TEXT, setup TEXT, created_at INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS changes (
   id TEXT PRIMARY KEY, project_id TEXT NOT NULL, slug TEXT NOT NULL, title TEXT NOT NULL, request TEXT NOT NULL,
   status TEXT NOT NULL, phase TEXT NOT NULL, iteration INTEGER NOT NULL DEFAULT 0, branch TEXT NOT NULL DEFAULT '',
   worktree_path TEXT NOT NULL DEFAULT '', base_commit TEXT NOT NULL DEFAULT '', lock_commit TEXT NOT NULL DEFAULT '',
   cost_usd REAL NOT NULL DEFAULT 0, tokens_in INTEGER NOT NULL DEFAULT 0, tokens_out INTEGER NOT NULL DEFAULT 0,
-  error TEXT NOT NULL DEFAULT '', pipeline TEXT NOT NULL, state TEXT NOT NULL,
+  error TEXT NOT NULL DEFAULT '', pr_url TEXT NOT NULL DEFAULT '', explore INTEGER NOT NULL DEFAULT 0, applied_commit TEXT NOT NULL DEFAULT '', pipeline TEXT NOT NULL, state TEXT NOT NULL,
   created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS phase_runs (
   id TEXT PRIMARY KEY, change_id TEXT NOT NULL, phase TEXT NOT NULL, iteration INTEGER NOT NULL, agent TEXT NOT NULL,
@@ -163,12 +181,23 @@ CREATE INDEX IF NOT EXISTS decisions_change ON decisions(change_id);
 CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
 `;
 
+/** Additive column migrations for databases created by older versions. */
+function migrate(sqlite: Database.Database) {
+  const has = (table: string, col: string) =>
+    (sqlite.prepare(`PRAGMA table_info(${table})`).all() as { name: string }[]).some((c) => c.name === col);
+  if (!has("projects", "setup")) sqlite.exec("ALTER TABLE projects ADD COLUMN setup TEXT");
+  if (!has("changes", "pr_url")) sqlite.exec("ALTER TABLE changes ADD COLUMN pr_url TEXT NOT NULL DEFAULT ''");
+  if (!has("changes", "applied_commit")) sqlite.exec("ALTER TABLE changes ADD COLUMN applied_commit TEXT NOT NULL DEFAULT ''");
+  if (!has("changes", "explore")) sqlite.exec("ALTER TABLE changes ADD COLUMN explore INTEGER NOT NULL DEFAULT 0");
+}
+
 export function openDb(file = join(DATA_DIR, "specloop.db")) {
   if (file !== ":memory:") mkdirSync(DATA_DIR, { recursive: true });
   const sqlite = new Database(file);
   sqlite.pragma("journal_mode = WAL");
   sqlite.pragma("busy_timeout = 5000");
   sqlite.exec(DDL);
+  migrate(sqlite);
   return drizzle(sqlite, { schema: { projects, changes, phaseRuns, events, testRuns, decisions, settings } });
 }
 

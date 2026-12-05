@@ -11,7 +11,7 @@ export function Button({ variant = "outline", className, ...p }: ButtonHTMLAttri
     <button
       {...p}
       className={cn(
-        "inline-flex items-center gap-1.5 rounded-md px-3 py-1.5 text-sm font-medium transition-colors disabled:opacity-45 disabled:pointer-events-none",
+        "inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-md px-3 py-1.5 text-sm font-medium transition-colors disabled:opacity-45 disabled:pointer-events-none",
         variant === "primary" && "bg-draft text-white hover:bg-[#1b418b]",
         variant === "outline" && "border border-rule-strong bg-sheet text-ink hover:border-ink-soft",
         variant === "quiet" && "text-ink-soft hover:text-ink hover:bg-rule/50",

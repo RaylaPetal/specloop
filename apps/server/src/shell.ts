@@ -14,10 +14,13 @@ export function sh(
 ): Promise<ShellResult> {
   return new Promise((resolve) => {
     const started = Date.now();
-    const child = spawn("bash", ["-lc", command], {
+    // Windows has no bash by default: run through cmd.exe there.
+    const win = process.platform === "win32";
+    const child = spawn(win ? command : "bash", win ? [] : ["-lc", command], {
       cwd: opts.cwd,
       env: { ...process.env, ...opts.env, CI: "1", FORCE_COLOR: "0" },
-      detached: true,
+      detached: !win,
+      shell: win,
     });
     let stdout = "";
     let stderr = "";
@@ -37,7 +40,10 @@ export function sh(
     });
     const kill = () => {
       try {
-        if (child.pid) process.kill(-child.pid, "SIGKILL");
+        // The whole process group on Unix; on Windows, taskkill /T takes the child's tree.
+        if (!child.pid) return;
+        if (win) spawn("taskkill", ["/pid", String(child.pid), "/T", "/F"]);
+        else process.kill(-child.pid, "SIGKILL");
       } catch {}
     };
     const timer = opts.timeoutMs ? setTimeout(() => {
@@ -57,17 +63,42 @@ export function sh(
   });
 }
 
-/** Run git with argv (no shell interpolation). Throws on non-zero exit. */
-export function git(cwd: string, args: string[]): Promise<string> {
+/**
+ * Run a program with argv (no shell interpolation), never prompting for input.
+ * Resolves with trimmed stdout; throws on non-zero exit, timeout or a missing binary.
+ */
+export function exec(cmd: string, args: string[], opts: { cwd: string; timeoutMs?: number; env?: NodeJS.ProcessEnv }): Promise<string> {
   return new Promise((resolve, reject) => {
-    const child = spawn("git", args, { cwd, env: { ...process.env, GIT_TERMINAL_PROMPT: "0" } });
+    const child = spawn(cmd, args, {
+      cwd: opts.cwd,
+      env: { ...process.env, GIT_TERMINAL_PROMPT: "0", GH_PROMPT_DISABLED: "1", ...opts.env },
+      stdio: ["ignore", "pipe", "pipe"],
+    });
     let out = "";
     let err = "";
+    let timedOut = false;
+    const timer = opts.timeoutMs
+      ? setTimeout(() => {
+          timedOut = true;
+          child.kill("SIGKILL");
+        }, opts.timeoutMs)
+      : null;
     child.stdout.on("data", (d) => (out += d));
     child.stderr.on("data", (d) => (err += d));
-    child.on("close", (code) =>
-      code === 0 ? resolve(out.trimEnd()) : reject(new Error(`git ${args.join(" ")}: ${err.trim() || out.trim()}`)),
-    );
-    child.on("error", reject);
+    child.on("close", (code) => {
+      if (timer) clearTimeout(timer);
+      if (code === 0) return resolve(out.trimEnd());
+      const why = timedOut ? `timed out after ${opts.timeoutMs}ms` : [err.trim(), out.trim()].filter(Boolean).join("\n") || `exit code ${code}`;
+      reject(new Error(`${cmd} ${args.join(" ")}: ${why}`));
+    });
+    child.on("error", (e: NodeJS.ErrnoException) => {
+      if (timer) clearTimeout(timer);
+      reject(e.code === "ENOENT" ? Object.assign(new Error(`${cmd}: command not found`), { code: "ENOENT" }) : e);
+    });
   });
+}
+
+/** Run git with argv (no shell interpolation). Throws on non-zero exit. */
+export function git(cwd: string, args: string[], timeoutMs?: number): Promise<string> {
+  return exec("git", args, { cwd, timeoutMs });
 }

@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { mkdtempSync } from "node:fs";
+import { existsSync, mkdtempSync, readdirSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -9,8 +9,11 @@ process.env.SPECLOOP_DATA = mkdtempSync(join(tmpdir(), "specloop-test-"));
 const { openDb } = await import("../src/db.js");
 const { Store } = await import("../src/store.js");
 const { Engine, newChangeRow } = await import("../src/engine.js");
-const { seedDemo, DEMO_PIPELINE } = await import("../src/demo.js");
+const { seedDemo, DEMO_PIPELINE: DEMO_GATED } = await import("../src/demo.js");
+// These tests run straight through; the proposal checkpoint has its own test.
+const DEMO_PIPELINE = { ...DEMO_GATED, loop: { ...DEMO_GATED.loop, proposalGate: false } };
 const { git } = await import("../src/shell.js");
+const { gateOf } = await import("@specloop/shared");
 
 async function waitFor(store: InstanceType<typeof Store>, id: string, statuses: string[], ms = 60_000) {
   const start = Date.now();
@@ -54,6 +57,16 @@ describe("engine with scripted agent", () => {
     const diff = await git(done.worktreePath, ["diff", done.lockCommit, "HEAD", "--", "test/"]);
     expect(diff).toBe("");
     expect(store.listDecisions(row.id).length).toBeGreaterThan(0);
+
+    // OpenSpec: validated before tests, archived on success with its delta applied to the main specs.
+    expect(events.some((e) => e.title === "OpenSpec validation passed")).toBe(true);
+    expect(events.some((e) => e.title === "Archived the OpenSpec change")).toBe(true);
+    expect(existsSync(join(done.worktreePath, "openspec/specs/slugify/spec.md"))).toBe(true);
+    expect(existsSync(join(done.worktreePath, "openspec/changes", done.slug))).toBe(false);
+    const archived = readdirSync(join(done.worktreePath, "openspec/changes/archive")).find((d) => d.endsWith(`-${done.slug}`));
+    expect(readFileSync(join(done.worktreePath, "openspec/changes/archive", archived!, "tasks.md"), "utf8")).toContain("- [x] 1.1");
+    // The spec phases were given OpenSpec's own instructions.
+    expect(store.listRuns(row.id).find((r) => r.phase === "propose")?.status).toBe("succeeded");
   }, 90_000);
 
   it("pauses at the approval gate and resumes on approve", async () => {
@@ -70,5 +83,47 @@ describe("engine with scripted agent", () => {
     engine.approve(row.id);
     const done = await waitFor(store, row.id, ["done", "failed", "needs_attention"]);
     expect(done.status).toBe("done");
+  }, 90_000);
+
+  it("explores, then pauses on the proposal until accepted, taking edits and requested changes", async () => {
+    const store = new Store(openDb(":memory:"));
+    const engine = new Engine(store);
+    const project = await seedDemo(store, join(process.env.SPECLOOP_DATA!, "demo-repo"));
+    const row = newChangeRow(project, "Explore test", "Add slugify", DEMO_GATED, true);
+    store.insertChange(row);
+    engine.enqueue(row.id);
+    const dir = (c: { worktreePath: string; slug: string }) => join(c.worktreePath, "openspec/changes", c.slug);
+
+    // Exploration, then a stop before the proposal.
+    let c = await waitFor(store, row.id, ["awaiting_approval", "failed", "needs_attention"]);
+    expect(gateOf(c)).toBe("exploration");
+    expect(readFileSync(join(dir(c), "exploration.md"), "utf8")).toContain("## Recommendation");
+    expect(existsSync(join(dir(c), "proposal.md"))).toBe(false);
+    engine.approve(row.id, "Default maxLength is 60.");
+
+    // Proposal written, stopped for review.
+    c = await waitFor(store, row.id, ["awaiting_approval", "failed", "needs_attention"]);
+    expect(gateOf(c)).toBe("proposal");
+    expect(store.getChangeRow(row.id)!.state.exploreNotes).toBe("Default maxLength is 60.");
+    expect(store.listRuns(row.id).some((r) => r.phase === "design")).toBe(false);
+
+    // The maintainer edits the proposal: committed on the branch.
+    await engine.saveDoc(row.id, "proposal.md", "# Edited\n");
+    expect(await git(c.worktreePath, ["log", "-1", "--format=%s"])).toContain("proposal.md edited by the maintainer");
+    await expect(engine.saveDoc(row.id, "../../../package.json", "x")).rejects.toThrow(/Not a document/);
+
+    // Asking for changes reruns the proposal agent and stops again.
+    engine.requestProposalChanges(row.id, "Mention the CLI.");
+    c = await waitFor(store, row.id, ["awaiting_approval", "failed", "needs_attention"]);
+    expect(gateOf(c)).toBe("proposal");
+    expect(store.listRuns(row.id).filter((r) => r.phase === "propose")).toHaveLength(2);
+    expect(store.getChangeRow(row.id)!.state.feedback).toBe("");
+
+    engine.approve(row.id);
+    const done = await waitFor(store, row.id, ["done", "failed", "needs_attention"]);
+    expect(done.error).toBe("");
+    expect(done.status).toBe("done");
+    const archived = readdirSync(join(done.worktreePath, "openspec/changes/archive")).find((d) => d.endsWith(`-${done.slug}`));
+    expect(existsSync(join(done.worktreePath, "openspec/changes/archive", archived!, "exploration.md"))).toBe(true);
   }, 90_000);
 });

@@ -1,0 +1,81 @@
+import { describe, expect, it } from "vitest";
+import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+
+process.env.FAKE_DELAY_MS = "0";
+process.env.SPECLOOP_DATA = mkdtempSync(join(tmpdir(), "specloop-merge-test-"));
+
+const { openDb } = await import("../src/db.js");
+const { Store } = await import("../src/store.js");
+const { Engine, newChangeRow } = await import("../src/engine.js");
+const { seedDemo, DEMO_PIPELINE: DEMO_GATED } = await import("../src/demo.js");
+const { git } = await import("../src/shell.js");
+const { api } = await import("../src/api.js");
+const DEMO_PIPELINE = { ...DEMO_GATED, loop: { ...DEMO_GATED.loop, proposalGate: false } };
+
+const ID = ["-c", "user.name=t", "-c", "user.email=t@localhost"];
+
+async function runToDone(store: InstanceType<typeof Store>, engine: InstanceType<typeof Engine>, projectId: string) {
+  const row = newChangeRow(store.getProject(projectId)!, "Add slugify utility", "Add slugify", DEMO_PIPELINE);
+  store.insertChange(row);
+  engine.enqueue(row.id);
+  const start = Date.now();
+  while (!["done", "failed", "needs_attention"].includes(store.getChange(row.id)!.status)) {
+    if (Date.now() - start > 60_000) throw new Error("timeout");
+    await new Promise((r) => setTimeout(r, 50));
+  }
+  return store.getChange(row.id)!;
+}
+
+async function commitOnMain(repo: string, file: string, content: string) {
+  writeFileSync(join(repo, file), content);
+  await git(repo, ["add", "-A"]);
+  await git(repo, [...ID, "commit", "-q", "-m", `main: ${file}`]);
+}
+
+describe("apply to the base branch, uncommitted", () => {
+  it("stages the change's edits in the base checkout without committing or moving any branch", async () => {
+    const store = new Store(openDb(":memory:"));
+    const engine = new Engine(store);
+    const app = api(store, engine);
+    const project = await seedDemo(store, join(process.env.SPECLOOP_DATA!, "a"));
+    const change = await runToDone(store, engine, project.id);
+    await commitOnMain(project.repoPath, "CHANGELOG.md", "meanwhile on main\n");
+    writeFileSync(join(project.repoPath, "NOTES.txt"), "my own untracked notes\n");
+    const mainBefore = await git(project.repoPath, ["rev-parse", "main"]);
+    const branchBefore = await git(project.repoPath, ["rev-parse", change.branch]);
+
+    const res = await app.request(`/api/changes/${change.id}/apply`, { method: "POST" });
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as { files: string[] };
+    expect(body.files).toContain("src/slugify.js");
+
+    expect(await git(project.repoPath, ["rev-parse", "main"])).toBe(mainBefore);
+    expect(await git(project.repoPath, ["rev-parse", change.branch])).toBe(branchBefore);
+    expect(readFileSync(join(project.repoPath, "src/slugify.js"), "utf8")).toContain("slugify");
+    const status = await git(project.repoPath, ["status", "--porcelain"]);
+    expect(status).toContain("A  src/slugify.js");
+    expect(status).toContain("?? NOTES.txt");
+    expect(store.getChange(change.id)!.appliedCommit).toBe(branchBefore);
+  }, 90_000);
+
+  it("touches nothing when the change conflicts with the base branch", async () => {
+    const store = new Store(openDb(":memory:"));
+    const engine = new Engine(store);
+    const app = api(store, engine);
+    const project = await seedDemo(store, join(process.env.SPECLOOP_DATA!, "b"));
+    const change = await runToDone(store, engine, project.id);
+    await commitOnMain(project.repoPath, "src/slugify.js", "export const slugify = () => 'mine';\n");
+    const mainBefore = await git(project.repoPath, ["rev-parse", "main"]);
+
+    const res = await app.request(`/api/changes/${change.id}/apply`, { method: "POST" });
+    expect(res.status).toBe(409);
+    const { error } = (await res.json()) as { error: string };
+    expect(error).toMatch(/conflicts with main/);
+    expect(error).toContain("src/slugify.js");
+    expect(await git(project.repoPath, ["rev-parse", "main"])).toBe(mainBefore);
+    expect(await git(project.repoPath, ["status", "--porcelain"])).toBe("");
+    expect(store.getChange(change.id)!.appliedCommit).toBe("");
+  }, 90_000);
+});

@@ -1,15 +1,18 @@
 import { useEffect, useState } from "react";
 import { Link, useNavigate } from "@tanstack/react-router";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { PHASE_LABEL, PIPELINE, type Phase } from "@specloop/shared";
-import { ArrowLeft, Check, Code2, Pause, Play, RotateCcw, Trash2, X } from "lucide-react";
+import { changePhases, gateOf, PHASE_LABEL, PIPELINE, type Change, type Phase } from "@specloop/shared";
+import { ArrowLeft, Check, ExternalLink, GitMerge, GitPullRequestArrow, Loader2, Pause, Play, RotateCcw, Trash2, Upload, X } from "lucide-react";
 import { api, useChangeStream } from "../api";
+import { Checkpoint } from "../components/Checkpoint";
+import { ChangeSummary } from "../components/Summary";
 import { Decisions, DiffView, SpecDocs } from "../components/DocViews";
 import { EventFeed } from "../components/EventFeed";
+import { OpenButton } from "../components/OpenButton";
 import { PipelineStrip } from "../components/PipelineStrip";
 import { StatusPill } from "../components/status";
 import { TestMatrix } from "../components/TestMatrix";
-import { Button, cn, Dialog, duration, money, Select, tokens } from "../components/ui";
+import { Button, cn, Dialog, duration, money, Select, Textarea, tokens } from "../components/ui";
 
 const TABS = ["Activity", "Spec", "Tests", "Code changes", "Decisions"] as const;
 type Tab = (typeof TABS)[number];
@@ -36,12 +39,21 @@ export function ChangePage({ id }: { id: string }) {
     onSettled: () => qc.invalidateQueries({ queryKey: ["change", id] }),
   });
 
-  if (error) return <p className="p-8 text-fail">{error.message}</p>;
+  if (error)
+    return (
+      <div className="px-8 py-7">
+        <Link to="/" className="mb-3 inline-flex items-center gap-1 text-sm text-ink-soft hover:text-ink">
+          <ArrowLeft size={15} /> Changes
+        </Link>
+        <p className="text-fail">{error.message}</p>
+      </div>
+    );
   if (!data) return null;
   const { change, project, runs, testRuns, decisions } = data;
   const lowConf = decisions.filter((d) => d.confidence < 0.6 && !d.override).length;
   const end = running ? now : change.updatedAt;
   const s = change.status;
+  const gate = gateOf(change);
 
   return (
     <div className="flex min-h-full flex-col px-4 py-6 sm:px-8">
@@ -60,7 +72,7 @@ export function ChangePage({ id }: { id: string }) {
           </p>
         </div>
         <div className="flex flex-wrap gap-2">
-          {s === "awaiting_approval" && (
+          {gate === "tasks" && (
             <Button variant="primary" onClick={() => act.mutate("approve")}>
               <Check size={15} /> Approve spec
             </Button>
@@ -78,9 +90,7 @@ export function ChangePage({ id }: { id: string }) {
           <Button onClick={() => setRetryOpen(true)} disabled={running}>
             <RotateCcw size={15} /> Rerun from…
           </Button>
-          <Button onClick={() => api.open({ changeId: id })} disabled={!change.worktreePath} title={change.worktreePath}>
-            <Code2 size={15} /> Open in editor
-          </Button>
+          <OpenButton target={{ changeId: id }} disabled={!change.worktreePath} title={change.worktreePath} />
           {running ? (
             <Button variant="danger" onClick={() => act.mutate("cancel")}>
               <X size={15} /> Stop
@@ -93,34 +103,30 @@ export function ChangePage({ id }: { id: string }) {
         </div>
       </header>
 
-      {(s === "needs_attention" || s === "failed" || s === "awaiting_approval") && change.error && (
+      {(s === "needs_attention" || s === "failed" || gate === "tasks") && change.error && (
         <div className={cn("mb-4 rounded-lg border px-4 py-3 text-sm", s === "failed" ? "border-fail/40 bg-fail-soft text-fail" : "border-wait/40 bg-wait-soft text-[#7a5508]")}>
           <p className="font-medium">{change.error}</p>
           {s === "needs_attention" && (
             <p className="mt-1 opacity-80">Check the Tests and Activity tabs, add an override or project note if the agents are missing context, then resume or rerun.</p>
           )}
-          {s === "awaiting_approval" && <p className="mt-1 opacity-80">Read the Spec tab, override any decision you disagree with, then approve.</p>}
+          {gate === "tasks" && <p className="mt-1 opacity-80">Read the Spec tab, override any decision you disagree with, then approve.</p>}
         </div>
       )}
-      {s === "done" && (
-        <div className="mb-4 rounded-lg border border-pass/40 bg-pass-soft px-4 py-3 text-sm text-[#1d5e3a]">
-          <p className="font-medium">Ready to merge. Every acceptance test passed {change.pipeline.loop.consistencyRuns} times in a row and review approved.</p>
-          <p className="mt-1">
-            Merge it from your repo with <code className="font-mono">git merge {change.branch}</code>, or push the branch and open a PR.
-          </p>
-        </div>
-      )}
+      {s === "done" && <ReadyBanner change={change} base={project.baseBranch} />}
+      {s === "done" && <ChangeSummary detail={data} onOpenTab={setTab} />}
 
-      <section className="mb-4 rounded-xl border border-rule bg-sheet px-4 pt-2">
-        <div className="overflow-x-auto"><PipelineStrip change={change} /></div>
-        <dl className="flex flex-wrap gap-x-8 gap-y-1 border-t border-rule px-2 py-2.5 text-sm">
+      {/* Stays in view while the page scrolls. */}
+      <section className="sticky top-0 z-20 -mx-4 mb-4 flex items-center gap-6 border-y border-rule bg-sheet/95 px-4 backdrop-blur sm:-mx-8 sm:px-8">
+        <div className="min-w-0 flex-1 overflow-x-auto"><PipelineStrip change={change} /></div>
+        <dl className="hidden shrink-0 items-center gap-4 text-xs text-ink-soft 2xl:flex">
           <Stat label="Cost" value={change.costUsd ? money(change.costUsd) : "n/a"} />
-          <Stat label="Tokens in / out" value={`${tokens(change.tokensIn)} / ${tokens(change.tokensOut)}`} />
+          <Stat label="Tokens" value={`${tokens(change.tokensIn)} / ${tokens(change.tokensOut)}`} />
           <Stat label="Elapsed" value={duration(end - change.createdAt)} />
           <Stat label="Test runs" value={String(testRuns.length)} />
-          <Stat label="Worktree" value={change.worktreePath || "not created"} mono />
         </dl>
       </section>
+
+      <Checkpoint detail={data} onOpenTab={setTab} />
 
       <div className="flex min-h-[32rem] flex-1 flex-col rounded-xl border border-rule bg-sheet">
         <nav className="flex gap-1 border-b border-rule px-3">
@@ -149,7 +155,7 @@ export function ChangePage({ id }: { id: string }) {
         </div>
       </div>
 
-      <RetryDialog open={retryOpen} onClose={() => setRetryOpen(false)} id={id} current={change.phase} />
+      <RetryDialog open={retryOpen} onClose={() => setRetryOpen(false)} id={id} current={change.phase} change={change} />
       <Dialog open={delOpen} onClose={() => setDelOpen(false)} title="Delete this change?">
         <p className="text-sm text-ink-soft">This removes its worktree and history from Specloop.</p>
         <div className="mt-5 flex justify-end gap-2">
@@ -176,24 +182,90 @@ export function ChangePage({ id }: { id: string }) {
   );
 }
 
-function Stat({ label, value, mono }: { label: string; value: string; mono?: boolean }) {
+function ReadyBanner({ change, base }: { change: Change; base: string }) {
+  const qc = useQueryClient();
+  const put = (c: Change) => qc.setQueryData(["change", change.id], (old: Awaited<ReturnType<typeof api.change>> | undefined) => (old ? { ...old, change: c } : old));
+  const pr = useMutation({
+    mutationFn: () => api.openPr(change.id),
+    onSuccess: (res) => put(res.change),
+    onSettled: () => qc.invalidateQueries({ queryKey: ["change", change.id] }),
+  });
+  const apply = useMutation({
+    mutationFn: () => api.applyToBase(change.id),
+    onSuccess: (res) => put(res.change),
+    onSettled: () => qc.invalidateQueries({ queryKey: ["change", change.id] }),
+  });
+  const prNumber = change.prUrl.match(/\/pull\/(\d+)/)?.[1];
+  const busy = pr.isPending || apply.isPending;
+  const error = pr.error ?? apply.error;
+
+  if (change.appliedCommit)
+    return (
+      <div className="mb-4 rounded-lg border border-pass/40 bg-pass-soft px-4 py-3 text-sm text-[#1d5e3a]">
+        <p className="flex items-center gap-2 font-medium">
+          <GitMerge size={15} /> Applied to <code className="font-mono">{base}</code> as uncommitted changes
+        </p>
+        <p className="mt-1.5 opacity-80">
+          They're staged in your checkout of <code className="font-mono">{base}</code>; nothing was committed or pushed. Review them in your editor or with{" "}
+          <code className="font-mono">git diff --cached</code>, then commit. To drop them: <code className="font-mono">git reset --hard</code>.
+        </p>
+      </div>
+    );
+
   return (
-    <div className="min-w-0">
-      <dt className="text-xs text-ink-faint">{label}</dt>
-      <dd className={cn("truncate tabular-nums", mono && "max-w-[28rem] font-mono text-[12.5px]")} title={value}>{value}</dd>
+    <div className="mb-4 rounded-lg border border-pass/40 bg-pass-soft px-4 py-3 text-sm text-[#1d5e3a]">
+      <div className="flex flex-wrap items-center gap-x-4 gap-y-2">
+        <p className="min-w-0 flex-1 font-medium">
+          {change.prUrl ? "Pull request open." : "Ready to merge."} Every acceptance test passed {change.pipeline.loop.consistencyRuns} times in a row and review approved.
+        </p>
+        <div className="flex flex-wrap gap-2">
+          {change.prUrl && (
+            <a href={change.prUrl} target="_blank" rel="noreferrer" className="inline-flex items-center gap-1.5 rounded-md border border-pass/50 bg-sheet px-3 py-1.5 text-sm font-medium text-ink hover:border-ink-soft">
+              <GitPullRequestArrow size={15} /> {prNumber ? `PR #${prNumber}` : "View PR"} <ExternalLink size={12} />
+            </a>
+          )}
+          <Button variant={change.prUrl ? "outline" : "primary"} onClick={() => pr.mutate()} disabled={busy}>
+            {pr.isPending ? <Loader2 size={15} className="animate-spin" /> : change.prUrl ? <Upload size={15} /> : <GitPullRequestArrow size={15} />}
+            {pr.isPending ? "Pushing…" : change.prUrl ? "Push updates" : "Push & open PR"}
+          </Button>
+          <Button onClick={() => apply.mutate()} disabled={busy} title={`Put this change's edits into your ${base} checkout, uncommitted, to review and commit yourself`}>
+            {apply.isPending ? <Loader2 size={15} className="animate-spin" /> : <GitMerge size={15} />} Apply to {base} (uncommitted)
+          </Button>
+        </div>
+      </div>
+      {error && <p className="mt-2 whitespace-pre-wrap rounded border border-fail/40 bg-sheet px-3 py-2 text-fail">{error.message}</p>}
+      {!change.prUrl && (
+        <p className="mt-1.5 opacity-80">
+          <b className="font-medium">Push & open PR</b> pushes <code className="font-mono">{change.branch}</code> and opens a PR with <code className="font-mono">gh</code>.{" "}
+          <b className="font-medium">Apply to {base}</b> puts the edits in your <code className="font-mono">{base}</code> checkout without committing, for you to review and commit.
+        </p>
+      )}
     </div>
   );
 }
 
-function RetryDialog({ open, onClose, id, current }: { open: boolean; onClose: () => void; id: string; current: Phase }) {
+function Stat({ label, value }: { label: string; value: string }) {
+  return (
+    <div className="flex items-baseline gap-1.5 whitespace-nowrap">
+      <dt className="text-ink-faint">{label}</dt>
+      <dd className="tabular-nums text-ink">{value}</dd>
+    </div>
+  );
+}
+
+function RetryDialog({ open, onClose, id, current, change }: { open: boolean; onClose: () => void; id: string; current: Phase; change: Change }) {
   const qc = useQueryClient();
   const [phase, setPhase] = useState<Phase>(current);
-  useEffect(() => setPhase(current), [current, open]);
+  const [instruction, setInstruction] = useState("");
+  useEffect(() => {
+    setPhase(current);
+    setInstruction("");
+  }, [current, open]);
   const resetsLock = PIPELINE.indexOf(phase) <= PIPELINE.indexOf("tests");
   return (
     <Dialog open={open} onClose={onClose} title="Rerun from a step">
       <Select value={phase} onChange={(e) => setPhase(e.target.value as Phase)}>
-        {PIPELINE.map((p) => (
+        {changePhases(change).map((p) => (
           <option key={p} value={p}>{PHASE_LABEL[p]}</option>
         ))}
       </Select>
@@ -202,12 +274,22 @@ function RetryDialog({ open, onClose, id, current }: { open: boolean; onClose: (
           ? "Later steps run again, and the acceptance tests are rewritten and locked again. Existing commits stay on the branch."
           : "Keeps the locked tests and continues the fix loop from this step."}
       </p>
+      <label className="mt-4 block">
+        <span className="mb-1 block text-sm font-medium">What should change? <span className="font-normal text-ink-faint">(optional)</span></span>
+        <Textarea
+          rows={4}
+          value={instruction}
+          onChange={(e) => setInstruction(e.target.value)}
+          placeholder="Keep the old command name as an alias; the panic button must also clear outfit locks…"
+        />
+        <span className="mt-1 block text-xs text-ink-faint">Every step of this rerun sees it, and it overrides what was decided before.</span>
+      </label>
       <div className="mt-5 flex justify-end gap-2">
         <Button variant="quiet" onClick={onClose}>Cancel</Button>
         <Button
           variant="primary"
           onClick={async () => {
-            await api.retry(id, phase);
+            await api.retry(id, phase, instruction);
             void qc.invalidateQueries({ queryKey: ["change", id] });
             onClose();
           }}

@@ -1,0 +1,13 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#2a5cbd"/>
+      <stop offset="1" stop-color="#1c428e"/>
+    </linearGradient>
+  </defs>
+  <!-- Rounded tile with the usual 10% margin so it sits well next to other app icons. -->
+  <rect x="100" y="100" width="824" height="824" rx="190" fill="url(#bg)"/>
+  <!-- The Specloop mark: a loop with a passing (green) station on it. -->
+  <circle cx="470" cy="512" r="215" fill="none" stroke="#f8fafb" stroke-width="72"/>
+  <circle cx="685" cy="512" r="86" fill="#3fb374" stroke="#1f4a9e" stroke-width="28"/>
+</svg>

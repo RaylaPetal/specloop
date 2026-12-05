@@ -1,0 +1,113 @@
+import { existsSync } from "node:fs";
+import { readdir, readFile } from "node:fs/promises";
+import { basename, join, relative } from "node:path";
+
+export interface Detected {
+  /** Human-readable stack labels, e.g. ".NET (Oathbound.slnx)". */
+  stack: string[];
+  setupCommand: string;
+  /** Suite command if the repo already has tests; empty lets the tests agent choose. */
+  testCommand: string;
+  /** JUnit/TRX report the test command writes, or a folder (trailing slash) of them. */
+  junitPath: string;
+}
+
+const SKIP = new Set(["node_modules", ".git", "bin", "obj", "dist", "build", "target", ".venv", "venv", "vendor", ".codegraph"]);
+
+/** Files up to `depth` levels below root, skipping dependency/build folders. */
+async function list(root: string, depth = 2): Promise<string[]> {
+  const out: string[] = [];
+  const walk = async (dir: string, d: number) => {
+    let entries;
+    try {
+      entries = await readdir(dir, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const e of entries) {
+      if (e.isDirectory()) {
+        if (d < depth && !SKIP.has(e.name) && !e.name.startsWith(".")) await walk(join(dir, e.name), d + 1);
+      } else out.push(relative(root, join(dir, e.name)));
+    }
+  };
+  await walk(root, 0);
+  return out;
+}
+
+const read = (p: string) => readFile(p, "utf8").catch(() => "");
+
+/** Deterministic, offline detection of how to install and test a repo. Cheap; no agent involved. */
+export async function detectProject(root: string): Promise<Detected> {
+  const files = await list(root);
+  const at = (f: string) => existsSync(join(root, f));
+  const stack: string[] = [];
+  const setup: string[] = [];
+  let testCommand = "";
+  let junitPath = "";
+
+  // ---- .NET
+  const projects = files.filter((f) => /\.(cs|fs)proj$/.test(f));
+  const solutions = files.filter((f) => /\.slnx?$/.test(f)).sort((a, b) => a.split("/").length - b.split("/").length);
+  if (solutions.length || projects.length) {
+    const entry = solutions[0] ?? projects.sort((a, b) => a.split("/").length - b.split("/").length)[0];
+    const sdks = (await Promise.all(projects.map((p) => read(join(root, p))))).join("\n");
+    stack.push(`.NET (${basename(entry)})${/Dalamud\.NET\.Sdk|DalamudPackager/.test(sdks) ? ", Dalamud plugin" : ""}`);
+    setup.push(`dotnet restore ${JSON.stringify(entry)}`);
+    if (/Microsoft\.NET\.Test\.Sdk|xunit|NUnit|MSTest/i.test(sdks)) {
+      // TRX ships with the SDK: no logger package needed in the repo.
+      // One .trx per test project lands in the folder; the engine reads them all.
+      testCommand = `dotnet test ${JSON.stringify(entry)} --logger trx --results-directory .specloop-results`;
+      junitPath = ".specloop-results/";
+    }
+  }
+
+  // ---- Node
+  if (at("package.json")) {
+    const pkg = JSON.parse((await read(join(root, "package.json"))) || "{}") as {
+      scripts?: Record<string, string>;
+      devDependencies?: Record<string, string>;
+      dependencies?: Record<string, string>;
+      packageManager?: string;
+    };
+    const pm = pkg.packageManager?.split("@")[0] ||
+      (at("pnpm-lock.yaml") ? "pnpm" : at("yarn.lock") ? "yarn" : at("bun.lockb") || at("bun.lock") ? "bun" : "npm");
+    const install = { pnpm: "pnpm install --frozen-lockfile", yarn: "yarn install --frozen-lockfile", bun: "bun install", npm: at("package-lock.json") ? "npm ci" : "npm install" }[pm] ?? "npm install";
+    stack.push(`Node (${pm})`);
+    setup.push(install);
+    const deps = { ...pkg.dependencies, ...pkg.devDependencies };
+    const x = { pnpm: "pnpm exec", yarn: "yarn", bun: "bunx", npm: "npx" }[pm] ?? "npx";
+    if (!testCommand) {
+      if (deps.vitest) {
+        testCommand = `${x} vitest run --reporter=default --reporter=junit --outputFile.junit=junit.xml`;
+        junitPath = "junit.xml";
+      } else if (pkg.scripts?.test && !/no test specified/.test(pkg.scripts.test)) {
+        testCommand = `${pm === "npm" ? "npm" : pm} test`;
+      }
+    }
+  }
+
+  // ---- Python
+  if (at("pyproject.toml") || at("requirements.txt")) {
+    stack.push("Python");
+    if (at("uv.lock")) setup.push("uv sync");
+    else if (at("poetry.lock")) setup.push("poetry install");
+    if (!testCommand && (files.some((f) => /(^|\/)test_.*\.py$|_test\.py$/.test(f)) || (await read(join(root, "pyproject.toml"))).includes("pytest"))) {
+      testCommand = `${at("uv.lock") ? "uv run " : at("poetry.lock") ? "poetry run " : ""}pytest --junitxml=junit.xml`;
+      junitPath = "junit.xml";
+    }
+  }
+
+  // ---- Rust / Go
+  if (at("Cargo.toml")) {
+    stack.push("Rust");
+    setup.push("cargo fetch");
+    testCommand ||= "cargo test";
+  }
+  if (at("go.mod")) {
+    stack.push("Go");
+    setup.push("go mod download");
+    testCommand ||= "go test ./...";
+  }
+
+  return { stack, setupCommand: setup.join(" && "), testCommand, junitPath };
+}

@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { PHASE_LABEL, type AgentEvent, type EventKind, type Phase, type PhaseRun } from "@specloop/shared";
-import { AlertTriangle, Brain, CircleDot, FileCode2, FlaskConical, MessageSquareText, TerminalSquare, Wrench, XOctagon } from "lucide-react";
+import { AlertTriangle, Brain, ChevronRight, CircleDot, FileCode2, FlaskConical, MessageSquareText, TerminalSquare, Wrench, XOctagon } from "lucide-react";
 import { AGENT_LABEL } from "./status";
 import { cn } from "./ui";
 
@@ -62,6 +62,55 @@ function EventRow({ e }: { e: AgentEvent }) {
   );
 }
 
+const money = (n: number) => (n < 0.01 && n > 0 ? "<$0.01" : `$${n.toFixed(2)}`);
+const dur = (ms: number) => {
+  const sec = Math.round(ms / 1000);
+  return sec < 60 ? `${sec}s` : `${Math.floor(sec / 60)}m ${String(sec % 60).padStart(2, "0")}s`;
+};
+const tok = (n: number) => (n >= 1_000_000 ? `${(n / 1_000_000).toFixed(1)}M` : n >= 1000 ? `${Math.round(n / 1000)}k` : String(n));
+
+/**
+ * One phase run's events. Finished runs fold into a single line with their cost so a long change stays readable;
+ * the running one, failed ones and the latest stay open.
+ */
+function PhaseGroup({ run, items, last, filtered }: { run: PhaseRun | undefined; items: AgentEvent[]; last: boolean; filtered: boolean }) {
+  const finished = !!run && run.status !== "running";
+  const [open, setOpen] = useState(!finished || last || run?.status === "failed");
+  const show = open || filtered || !run;
+  const steps = items.filter((e) => e.kind === "command" || e.kind === "tool" || e.kind === "file").length;
+  const summary = finished ? items.find((e) => e.kind === "status" && e.title.endsWith("finished"))?.body : "";
+  return (
+    <section className="mb-1">
+      {run && (
+        <h4 className="sticky top-0 z-10 -mx-3 mb-0.5 border-b border-rule/70 bg-sheet/95 backdrop-blur">
+          <button onClick={() => setOpen(!open)} className="flex w-full items-baseline gap-2 px-4 py-1.5 text-left text-sm hover:bg-rule/30" aria-expanded={show}>
+            <ChevronRight size={14} className={cn("shrink-0 self-center text-ink-faint transition-transform", show && "rotate-90")} />
+            <span className="shrink-0 font-semibold">{PHASE_LABEL[run.phase as Phase]}</span>
+            {run.iteration > 0 && (run.phase === "implement" || run.phase === "verify" || run.phase === "review") && <span className="shrink-0 text-ink-soft">round {run.iteration}</span>}
+            {run.status === "running" && <span className="text-xs text-draft">running</span>}
+            {run.status === "failed" && <span className="text-xs text-fail">failed</span>}
+            {!show && summary && <span className="min-w-0 truncate text-xs text-ink-soft">{summary}</span>}
+            <span className="ml-auto flex shrink-0 items-baseline gap-3 text-xs text-ink-faint tabular-nums">
+              {finished && run.endedAt && <span>{dur(run.endedAt - run.startedAt)}</span>}
+              {steps > 0 && <span>{steps} steps</span>}
+              {run.tokensIn > 0 && <span title="Tokens in / out">{tok(run.tokensIn)} / {tok(run.tokensOut)}</span>}
+              {run.costUsd > 0 && <span className={cn("font-medium", run.costUsd >= 2 ? "text-wait" : "text-ink-soft")}>{money(run.costUsd)}</span>}
+              <span>{`${AGENT_LABEL[run.agent]}${run.model ? ` ${run.model}` : ""}${run.effort ? `, ${run.effort}` : ""}`}</span>
+            </span>
+          </button>
+        </h4>
+      )}
+      {show && (
+        <ul>
+          {items.map((e) => (
+            <EventRow key={e.id} e={e} />
+          ))}
+        </ul>
+      )}
+    </section>
+  );
+}
+
 export function EventFeed({ events, runs }: { events: AgentEvent[]; runs: PhaseRun[] }) {
   const [filter, setFilter] = useState<(typeof FILTERS)[number]["id"]>("all");
   const box = useRef<HTMLDivElement>(null);
@@ -108,26 +157,7 @@ export function EventFeed({ events, runs }: { events: AgentEvent[]; runs: PhaseR
       >
         {!shown.length && <p className="px-2 py-8 text-center text-sm text-ink-faint">Nothing here yet. Agent activity streams in as it happens.</p>}
         {groups.map((g, i) => (
-          <section key={i} className="mb-1">
-            {g.run && (
-              <h4 className="sticky top-0 z-10 -mx-3 mb-0.5 flex items-baseline gap-2 border-b border-rule/70 bg-sheet/95 px-4 py-1.5 text-sm backdrop-blur">
-                <span className="font-semibold">{PHASE_LABEL[g.run.phase as Phase]}</span>
-                {g.run.iteration > 0 && (g.run.phase === "implement" || g.run.phase === "verify" || g.run.phase === "review") && (
-                  <span className="text-ink-soft">round {g.run.iteration}</span>
-                )}
-                <span className="ml-auto text-xs text-ink-faint">
-                  {AGENT_LABEL[g.run.agent]}
-                  {g.run.model ? ` ${g.run.model}` : ""}
-                  {g.run.effort ? `, ${g.run.effort} effort` : ""}
-                </span>
-              </h4>
-            )}
-            <ul>
-              {g.items.map((e) => (
-                <EventRow key={e.id} e={e} />
-              ))}
-            </ul>
-          </section>
+          <PhaseGroup key={i} run={g.run} items={g.items} last={i === groups.length - 1} filtered={filter !== "all"} />
         ))}
       </div>
     </div>

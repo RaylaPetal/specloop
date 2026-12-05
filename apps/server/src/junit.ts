@@ -39,6 +39,24 @@ export function parseJUnit(xml: string): TestCaseResult[] {
   return results;
 }
 
+/** Visual Studio TRX (what `dotnet test --logger trx` writes without extra packages). */
+export function parseTrx(xml: string): TestCaseResult[] {
+  const results: TestCaseResult[] = [];
+  const re = /<UnitTestResult\b([^>]*?)(\/>|>([\s\S]*?)<\/UnitTestResult>)/g;
+  for (const m of xml.matchAll(re)) {
+    const outcome = attr(m[1], "outcome");
+    const status: TestCaseResult["status"] = outcome === "Passed" ? "passed" : /Failed|Error|Timeout|Aborted/.test(outcome) ? "failed" : "skipped";
+    const msg = m[3]?.match(/<Message>([\s\S]*?)<\/Message>/)?.[1];
+    results.push({ name: attr(m[1], "testName"), status, message: status === "failed" && msg ? decode(msg).trim().slice(0, 1500) : undefined });
+  }
+  return results;
+}
+
+/** Parses a JUnit or TRX report, whichever it is. */
+export function parseTestReport(xml: string): TestCaseResult[] {
+  return /<UnitTestResult\b/.test(xml) ? parseTrx(xml) : parseJUnit(xml);
+}
+
 /** Stable fingerprint of a failure, used for stall detection. */
 export function failureSignature(results: TestCaseResult[], outputTail: string): string {
   const failed = results.filter((r) => r.status === "failed").map((r) => r.name).sort();

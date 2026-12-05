@@ -3,3 +3,7 @@ dist
 data/
 *.db
 .sdd/
+
+# Desktop app build output
+apps/desktop/stage/
+apps/desktop/release/

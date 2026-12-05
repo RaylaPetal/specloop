@@ -3,12 +3,14 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "dev": "pnpm -r --parallel --filter ./apps/* dev",
+    "dev": "pnpm -r --parallel --filter \"./apps/*\" dev",
     "build": "pnpm --filter @specloop/web build",
     "start": "pnpm build && pnpm --filter @specloop/server start",
     "typecheck": "pnpm -r typecheck",
     "test": "pnpm --filter @specloop/server test",
-    "demo": "pnpm --filter @specloop/server demo"
+    "demo": "pnpm --filter @specloop/server demo",
+    "desktop": "pnpm --filter @specloop/desktop start",
+    "desktop:dist": "pnpm --filter @specloop/desktop dist"
   },
   "packageManager": "pnpm@10.28.0"
 }

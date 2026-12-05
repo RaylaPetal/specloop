@@ -2,6 +2,7 @@ import { Codex } from "@openai/codex-sdk";
 import { existsSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
+import { sessionTools } from "../tools.js";
 import { AgentError, clip, extractJson, tail, type AgentAdapter, type AgentRunRequest, type AgentRunResult } from "./types.js";
 
 export const codexAdapter: AgentAdapter = {
@@ -14,12 +15,14 @@ export const codexAdapter: AgentAdapter = {
   },
 
   async run(req: AgentRunRequest): Promise<AgentRunResult> {
-    const codex = new Codex(
-      process.env.CODEX_API_KEY || process.env.OPENAI_API_KEY
-        ? { apiKey: process.env.CODEX_API_KEY || process.env.OPENAI_API_KEY }
-        : {},
-    );
-    const thread = codex.startThread({
+    const tools = await sessionTools(req.cwd, req.phase);
+    const apiKey = process.env.CODEX_API_KEY || process.env.OPENAI_API_KEY;
+    // MCP servers go in as per-session --config overrides; ~/.codex/config.toml is left untouched.
+    const codex = new Codex({
+      ...(apiKey ? { apiKey } : {}),
+      config: Object.keys(tools.mcpServers).length ? { mcp_servers: tools.mcpServers } : undefined,
+    });
+    const options = {
       workingDirectory: req.cwd,
       additionalDirectories: req.additionalDirectories,
       model: req.config.model || undefined,
@@ -28,10 +31,11 @@ export const codexAdapter: AgentAdapter = {
       approvalPolicy: "never",
       networkAccessEnabled: !req.readOnly, // installs / test deps
       skipGitRepoCheck: true,
-    });
+    } as const;
+    const thread = req.resumeSessionId ? codex.resumeThread(req.resumeSessionId, options) : codex.startThread(options);
 
     // Codex has no separate system prompt channel; prepend it.
-    const prompt = `${req.systemPrompt}\n\n---\n\n${req.prompt}`;
+    const prompt = `${req.systemPrompt}${tools.instructions}\n\n---\n\n${req.prompt}`;
     const { events } = await thread.runStreamed(prompt, { outputSchema: req.outputSchema, signal: req.signal });
 
     let finalText = "";

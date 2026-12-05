@@ -4,6 +4,7 @@ import { EventEmitter } from "node:events";
 import {
   DEFAULT_PIPELINE,
   PipelineConfigSchema,
+  normalizePipeline,
   type AgentEvent,
   type Change,
   type Decision,
@@ -11,10 +12,14 @@ import {
   type PhaseRun,
   type PipelineConfig,
   type Project,
+  type ProjectSetup,
   type StreamMessage,
   type TestRun,
 } from "@specloop/shared";
-import { changes, decisions, events, phaseRuns, projects, settings, testRuns, type Db, type EngineState } from "./db.js";
+import { changes, decisions, emptyState, events, phaseRuns, projects, settings, testRuns, type Db, type EngineState } from "./db.js";
+
+/** Rows saved by older versions predate some pipeline phases. */
+const withPipeline = <T extends { pipeline: PipelineConfig | null }>(r: T): T => ({ ...r, pipeline: normalizePipeline(r.pipeline) });
 
 export class Store {
   readonly bus = new EventEmitter();
@@ -41,18 +46,23 @@ export class Store {
 
   // ---- projects
   listProjects(): Project[] {
-    return this.db.select().from(projects).orderBy(asc(projects.name)).all() as Project[];
+    return (this.db.select().from(projects).orderBy(asc(projects.name)).all() as Project[]).map(withPipeline);
   }
   getProject(id: string): Project | undefined {
-    return this.db.select().from(projects).where(eq(projects.id, id)).get() as Project | undefined;
+    const p = this.db.select().from(projects).where(eq(projects.id, id)).get() as Project | undefined;
+    return p && withPipeline(p);
   }
-  createProject(p: Omit<Project, "id" | "createdAt">): Project {
-    const row = { ...p, id: nanoid(10), createdAt: Date.now() };
+  createProject(p: Omit<Project, "id" | "createdAt" | "setup"> & { setup?: Project["setup"] }): Project {
+    const row: Project = { ...p, setup: p.setup ?? null, id: nanoid(10), createdAt: Date.now() };
     this.db.insert(projects).values(row).run();
     return row;
   }
   updateProject(id: string, patch: Partial<Omit<Project, "id" | "createdAt">>) {
     this.db.update(projects).set(patch).where(eq(projects.id, id)).run();
+    return this.getProject(id);
+  }
+  setProjectSetup(id: string, setup: ProjectSetup) {
+    this.db.update(projects).set({ setup: { ...setup, updatedAt: Date.now() } }).where(eq(projects.id, id)).run();
     return this.getProject(id);
   }
   deleteProject(id: string) {
@@ -67,10 +77,11 @@ export class Store {
   listChanges(projectId?: string): Change[] {
     const q = this.db.select().from(changes);
     const rows = (projectId ? q.where(eq(changes.projectId, projectId)) : q).orderBy(desc(changes.updatedAt)).all();
-    return rows.map((r) => this.toChange(r));
+    return rows.map((r) => this.toChange(withPipeline(r)));
   }
   getChangeRow(id: string) {
-    return this.db.select().from(changes).where(eq(changes.id, id)).get();
+    const r = this.db.select().from(changes).where(eq(changes.id, id)).get();
+    return r && withPipeline({ ...r, state: { ...emptyState(), ...r.state } });
   }
   getChange(id: string): Change | undefined {
     const r = this.getChangeRow(id);

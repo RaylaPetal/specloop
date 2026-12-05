@@ -6,24 +6,31 @@ import "diff2html/bundles/css/diff2html.min.css";
 import { PHASE_LABEL, type Decision, type Phase, type PhaseRun } from "@specloop/shared";
 import { ExternalLink } from "lucide-react";
 import { api } from "../api";
+import { useOpenInEditor } from "./OpenButton";
 import { Button, cn, Empty, Textarea } from "./ui";
 
-const DOC_ORDER = ["proposal.md", "design.md", "tasks.md"];
+/** Tab label for an OpenSpec change file: proposal.md → Proposal, specs/user-auth/spec.md → Spec: user-auth. */
+const docLabel = (f: string) => {
+  const spec = f.match(/^specs\/(.+)\/spec\.md$/);
+  if (spec) return `Spec: ${spec[1]}`;
+  return f.replace(/\.md$/, "").replace(/^./, (c) => c.toUpperCase());
+};
 
 export function SpecDocs({ changeId }: { changeId: string }) {
   const { data } = useQuery({ queryKey: ["docs", changeId], queryFn: () => api.docs(changeId) });
-  const files = Object.keys(data ?? {}).sort((a, b) => (DOC_ORDER.indexOf(a) + 99) % 100 - (DOC_ORDER.indexOf(b) + 99) % 100 || a.localeCompare(b));
+  // The server already orders them the way OpenSpec builds them: proposal, specs, design, tasks.
+  const files = Object.keys(data ?? {});
   const [tab, setTab] = useState<string | null>(null);
   const active = tab && files.includes(tab) ? tab : files[0];
   const rendered = useMemo(() => (active && data ? (marked.parse(data[active], { async: false }) as string) : ""), [active, data]);
 
-  if (!files.length) return <Empty title="No spec documents yet">The proposal, design and task list appear here as each phase finishes.</Empty>;
+  if (!files.length) return <Empty title="No spec documents yet">The OpenSpec proposal, specs, design and tasks appear here as each phase finishes.</Empty>;
   return (
     <div>
-      <div className="mb-5 flex items-center gap-1 border-b border-rule">
+      <div className="mb-5 flex flex-wrap items-center gap-1 border-b border-rule">
         {files.map((f) => (
           <button key={f} onClick={() => setTab(f)} className={cn("-mb-px border-b-2 px-3 py-2 text-sm", f === active ? "border-draft font-medium text-ink" : "border-transparent text-ink-soft hover:text-ink")}>
-            {f.replace(/\.md$/, "").replace(/^./, (c) => c.toUpperCase())}
+            {docLabel(f)}
           </button>
         ))}
       </div>
@@ -33,39 +40,144 @@ export function SpecDocs({ changeId }: { changeId: string }) {
   );
 }
 
+interface FileDiff {
+  path: string;
+  text: string;
+  added: number;
+  removed: number;
+}
+
+/** Splits a unified diff into one entry per file, with line counts. */
+function splitDiff(diff: string): FileDiff[] {
+  return diff
+    .split(/^(?=diff --git )/m)
+    .filter((t) => t.startsWith("diff --git "))
+    .map((text) => {
+      const path = text.match(/^\+\+\+ b\/(.+)$/m)?.[1] ?? text.match(/^diff --git a\/(.+?) b\//)?.[1] ?? "?";
+      let added = 0;
+      let removed = 0;
+      for (const l of text.split("\n")) {
+        if (l.startsWith("+") && !l.startsWith("+++")) added++;
+        else if (l.startsWith("-") && !l.startsWith("---")) removed++;
+      }
+      return { path, text, added, removed };
+    });
+}
+
+/** Files the user ticked as reviewed, per change, kept in the browser. */
+function useReviewed(changeId: string) {
+  const key = `specloop.reviewed.${changeId}`;
+  const [set, setSet] = useState<Set<string>>(() => new Set(JSON.parse(localStorage.getItem(key) ?? "[]") as string[]));
+  const toggle = (f: string) =>
+    setSet((old) => {
+      const next = new Set(old);
+      if (next.has(f)) next.delete(f);
+      else next.add(f);
+      localStorage.setItem(key, JSON.stringify([...next]));
+      return next;
+    });
+  return { reviewed: set, toggle };
+}
+
 export function DiffView({ changeId, runs }: { changeId: string; runs: PhaseRun[] }) {
   const impl = runs.filter((r) => r.phase === "implement" && r.commit);
   const [run, setRun] = useState<string>("");
   const [split, setSplit] = useState(false);
-  const { data, isLoading } = useQuery({ queryKey: ["diff", changeId, run, impl.length], queryFn: () => api.diff(changeId, run || undefined) });
-  const html = useMemo(() => (data ? diffHtml(data, { drawFileList: true, matching: "lines", outputFormat: split ? "side-by-side" : "line-by-line" }) : ""), [data, split]);
-  const files = useMemo(() => [...(data ?? "").matchAll(/^\+\+\+ b\/(.+)$/gm)].map((m) => m[1]), [data]);
+  const [selected, setSelected] = useState<string | null>(null);
+  const openFile = useOpenInEditor();
+  const { reviewed, toggle } = useReviewed(changeId);
+  const { data, isLoading } = useQuery({ queryKey: ["diff", changeId, run, impl.length], queryFn: () => api.diff(changeId, { run: run || undefined }) });
+  const files = useMemo(() => splitDiff(data ?? ""), [data]);
+  const current = files.find((f) => f.path === selected) ?? null;
+  const shown = current ? current.text : (data ?? "");
+  const html = useMemo(
+    () => (shown ? diffHtml(shown, { drawFileList: false, matching: "lines", outputFormat: split ? "side-by-side" : "line-by-line" }) : ""),
+    [shown, split],
+  );
+  const done = files.filter((f) => reviewed.has(f.path)).length;
 
+  if (isLoading) return null;
+  if (!data) return <Empty title="No code changes yet">Spec documents are excluded here; see the Spec tab.</Empty>;
   return (
-    <div>
-      <div className="mb-4 flex flex-wrap items-center gap-2">
-        <div className="flex rounded-md border border-rule-strong bg-sheet p-0.5 text-sm">
-          <button onClick={() => setRun("")} className={cn("rounded px-2.5 py-1", !run ? "bg-ink text-white" : "text-ink-soft")}>Whole change</button>
+    <div className="grid gap-5 lg:grid-cols-[18rem_minmax(0,1fr)]">
+      <aside className="min-w-0 lg:sticky lg:top-14 lg:max-h-[calc(100vh-8rem)] lg:self-start lg:overflow-y-auto">
+        <div className="mb-2 flex rounded-md border border-rule-strong bg-sheet p-0.5 text-sm">
+          <button onClick={() => setRun("")} className={cn("flex-1 rounded px-2 py-1", !run ? "bg-ink text-white" : "text-ink-soft")}>Whole change</button>
           {impl.map((r) => (
-            <button key={r.id} onClick={() => setRun(r.id)} className={cn("rounded px-2.5 py-1", run === r.id ? "bg-ink text-white" : "text-ink-soft")}>
-              Round {r.iteration}
+            <button key={r.id} onClick={() => setRun(r.id)} className={cn("rounded px-2 py-1", run === r.id ? "bg-ink text-white" : "text-ink-soft")} title={`What implement round ${r.iteration} changed`}>
+              R{r.iteration}
             </button>
           ))}
         </div>
-        <label className="ml-auto flex items-center gap-1.5 text-sm text-ink-soft">
-          <input type="checkbox" checked={split} onChange={(e) => setSplit(e.target.checked)} className="accent-draft" /> Side by side
-        </label>
+        <div className="mb-1 flex items-center justify-between px-1 text-xs text-ink-faint">
+          <span>{files.length} file{files.length === 1 ? "" : "s"}</span>
+          <span className={cn(done === files.length && "text-pass")}>{done}/{files.length} reviewed</span>
+        </div>
+        {openFile.error && <p role="alert" className="mb-1 text-xs text-fail">{openFile.error}</p>}
+        <ul className="space-y-px text-[13px]">
+          <li>
+            <button onClick={() => setSelected(null)} className={cn("w-full rounded px-2 py-1 text-left", !current ? "bg-draft-soft font-medium text-ink" : "text-ink-soft hover:bg-rule/50")}>
+              All files
+            </button>
+          </li>
+          {files.map((f) => {
+            const name = f.path.split("/").pop()!;
+            const dir = f.path.slice(0, -name.length);
+            return (
+              <li key={f.path} className={cn("group flex items-center gap-1.5 rounded px-1.5", current?.path === f.path ? "bg-draft-soft" : "hover:bg-rule/50")}>
+                <input type="checkbox" className="accent-pass" checked={reviewed.has(f.path)} onChange={() => toggle(f.path)} aria-label={`Reviewed ${f.path}`} title="Mark as reviewed" />
+                <button onClick={() => setSelected(f.path)} className="min-w-0 flex-1 py-1 text-left" title={f.path}>
+                  <span className={cn("block truncate", reviewed.has(f.path) ? "text-ink-faint line-through decoration-rule-strong" : "text-ink")}>{name}</span>
+                  {dir && <span className="block truncate text-[11px] text-ink-faint">{dir}</span>}
+                </button>
+                <span className="shrink-0 font-mono text-[11px] tabular-nums">
+                  <span className="text-pass">+{f.added}</span> <span className="text-fail">−{f.removed}</span>
+                </span>
+                <button onClick={() => openFile.open({ changeId, file: f.path })} className="shrink-0 p-0.5 text-ink-faint opacity-0 group-hover:opacity-100 hover:text-draft focus:opacity-100" title="Open in your editor" aria-label={`Open ${f.path} in your editor`}>
+                  <ExternalLink size={13} />
+                </button>
+              </li>
+            );
+          })}
+        </ul>
+      </aside>
+      <div className="min-w-0">
+        <div className="mb-3 flex flex-wrap items-center gap-2">
+          <p className="min-w-0 truncate font-mono text-sm">{current ? current.path : "All files"}</p>
+          {current && (
+            <>
+              <Button variant="quiet" onClick={() => openFile.open({ changeId, file: current.path })}>
+                <ExternalLink size={14} /> Open in editor
+              </Button>
+              <label className="flex items-center gap-1.5 text-sm text-ink-soft">
+                <input type="checkbox" className="accent-pass" checked={reviewed.has(current.path)} onChange={() => toggle(current.path)} /> Reviewed
+              </label>
+            </>
+          )}
+          <label className="ml-auto flex items-center gap-1.5 text-sm text-ink-soft">
+            <input type="checkbox" checked={split} onChange={(e) => setSplit(e.target.checked)} className="accent-draft" /> Side by side
+          </label>
+        </div>
+        <div dangerouslySetInnerHTML={{ __html: html }} />
+        {current && (
+          <div className="mt-3 flex justify-end">
+            {(() => {
+              const i = files.indexOf(current);
+              const next = files[i + 1];
+              return next ? (
+                <Button
+                  onClick={() => {
+                    if (!reviewed.has(current.path)) toggle(current.path);
+                    setSelected(next.path);
+                  }}
+                >
+                  Mark reviewed, next file
+                </Button>
+              ) : null;
+            })()}
+          </div>
+        )}
       </div>
-      {files.length > 0 && (
-        <div className="mb-3 flex flex-wrap gap-1.5">
-          {files.map((f) => (
-            <button key={f} onClick={() => api.open({ changeId, file: f })} className="inline-flex items-center gap-1 rounded border border-rule bg-sheet px-2 py-0.5 font-mono text-xs text-ink-soft hover:border-draft hover:text-draft" title="Open in your editor">
-              {f} <ExternalLink size={11} />
-            </button>
-          ))}
-        </div>
-      )}
-      {isLoading ? null : data ? <div dangerouslySetInnerHTML={{ __html: html }} /> : <Empty title="No code changes yet">Spec documents are excluded here; see the Spec tab.</Empty>}
     </div>
   );
 }

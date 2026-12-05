@@ -3,6 +3,7 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { DEFAULT_PIPELINE, type PipelineConfig } from "@specloop/shared";
 import { api } from "../api";
 import { PipelineEditor } from "../components/PipelineEditor";
+import { ToolsPanel } from "../components/Setup";
 import { AGENT_LABEL } from "../components/status";
 import { Button, cn, Field, Input } from "../components/ui";
 
@@ -45,6 +46,14 @@ export function Settings() {
         <Field label="Command used by Open in editor" hint="Receives the worktree folder, then the file. Examples: code, codium, zed, rider, subl">
           <Input value={editor} onChange={(e) => setEditor(e.target.value)} className="max-w-sm font-mono" />
         </Field>
+      </section>
+
+      <section className="mb-6 rounded-xl border border-rule bg-sheet p-5">
+        <h2 className="mb-1 font-semibold">AI tools</h2>
+        <p className="mb-2 text-sm text-ink-soft">
+          Installed on this machine and wired into Specloop's agent sessions only. Your own Claude Code and Codex configuration is not changed.
+        </p>
+        <ToolsPanel />
       </section>
 
       <section className="rounded-xl border border-rule bg-sheet p-5">

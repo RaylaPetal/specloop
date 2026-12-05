@@ -1,11 +1,12 @@
 import PQueue from "p-queue";
 import { createHash } from "node:crypto";
 import { existsSync } from "node:fs";
-import { mkdir, readFile, rm } from "node:fs/promises";
-import { join } from "node:path";
+import { mkdir, readdir, readFile, rm, stat, writeFile } from "node:fs/promises";
+import { join, resolve } from "node:path";
 import {
   AGENT_KINDS,
   PIPELINE,
+  gateOf,
   PHASE_LABEL,
   type AgentConfig,
   type AgentKind,
@@ -18,11 +19,14 @@ import {
 } from "@specloop/shared";
 import { adapters, AgentError, tail } from "./agents/index.js";
 import { emptyState, type EngineState } from "./db.js";
-import { failureSignature, parseJUnit } from "./junit.js";
+import { failureSignature, parseTestReport } from "./junit.js";
 import { WORKTREES_DIR } from "./paths.js";
+import { applyInstructions, archiveChange, artifactInstructions, ensureChange, ensureOpenSpec, isOpenSpecRepo, projectContext, validateChange } from "./openspec.js";
+import { SETUP_BRANCH } from "./setup.js";
 import { buildPrompt, changeDir, SYSTEM_PROMPT } from "./prompts.js";
 import { outputJsonSchema, parseOutput } from "./schema.js";
-import { git, sh } from "./shell.js";
+import { exec, git, sh } from "./shell.js";
+import { toolStatus } from "./tools.js";
 import type { Store } from "./store.js";
 
 const COMMIT_ID = ["-c", "user.name=Specloop", "-c", "user.email=specloop@localhost"];
@@ -102,26 +106,67 @@ export class Engine {
   }
 
   resume(id: string) {
+    const row = this.store.getChangeRow(id);
+    const cap = row?.pipeline.loop.maxCostUsd;
+    // Resuming after hitting the cost cap allows another cap's worth of spend.
+    if (row && cap && row.costUsd - row.state.costCapBase >= cap) this.store.updateState(id, { costCapBase: row.costUsd });
     this.store.updateChange(id, { status: "queued", error: "" });
     this.enqueue(id);
   }
 
-  approve(id: string) {
-    this.store.updateState(id, { tasksApproved: true });
+  /** Lets a change stopped at a human checkpoint go on. Notes are the maintainer's answers to an exploration. */
+  approve(id: string, notes = "") {
+    const change = this.store.getChange(id);
+    if (!change) return;
+    const gate = gateOf(change);
+    if (gate === "exploration") this.store.updateState(id, { exploreNotes: notes.trim() });
+    else if (gate === "proposal") {
+      this.store.updateState(id, { proposalApproved: true });
+      this.log(id, "status", "Proposal accepted");
+    } else this.store.updateState(id, { tasksApproved: true });
+    this.resume(id);
+  }
+
+  /** Saves the maintainer's edit to one of the change's OpenSpec documents and commits it. */
+  async saveDoc(id: string, file: string, content: string) {
+    const { change } = this.ctx(id);
+    if (this.active.has(id) || change.status === "running" || change.status === "queued") throw new Error("Pause the change before editing its documents");
+    const dir = join(change.worktreePath, changeDir(change));
+    const path = resolve(dir, file);
+    if (!file.endsWith(".md") || !path.startsWith(dir + "/") || !existsSync(path)) throw new Error(`Not a document of this change: ${file}`);
+    await writeFile(path, content.endsWith("\n") ? content : content + "\n");
+    if (!(await git(change.worktreePath, ["status", "--porcelain", "--", path]))) return;
+    await this.commit(change.worktreePath, `specloop(${change.slug}): ${file} edited by the maintainer`);
+    this.log(id, "file", `You edited ${file}`);
+  }
+
+  /** Sends the proposal back to its agent with the maintainer's feedback. */
+  requestProposalChanges(id: string, feedback: string) {
+    this.store.updateState(id, { feedback: feedback.trim(), proposalApproved: false });
+    this.store.updateChange(id, { phase: "propose" });
+    this.log(id, "status", "Changes requested on the proposal", feedback.trim());
     this.resume(id);
   }
 
   /** Restart from a given phase. Restarting at or before `tests` drops the test lock. */
-  retryFrom(id: string, phase: Phase) {
+  retryFrom(id: string, phase: Phase, instruction = "") {
     const idx = PIPELINE.indexOf(phase);
     if (idx <= PIPELINE.indexOf("tests")) {
       const row = this.store.getChangeRow(id)!;
-      this.store.updateState(id, { ...emptyState(), tasksApproved: row.state.tasksApproved && idx > PIPELINE.indexOf("tasks") });
-      this.store.updateChange(id, { phase, iteration: 0, lockCommit: "" });
+      this.store.updateState(id, {
+        ...emptyState(),
+        tasksApproved: row.state.tasksApproved && idx > PIPELINE.indexOf("tasks"),
+        exploreNotes: idx > PIPELINE.indexOf("explore") ? row.state.exploreNotes : "",
+        proposalApproved: row.state.proposalApproved && idx > PIPELINE.indexOf("propose"),
+        costCapBase: row.state.costCapBase,
+      });
+      this.store.updateChange(id, { phase, iteration: 0, lockCommit: "", ...(phase === "explore" ? { explore: true } : {}) });
     } else {
       this.store.updateState(id, { stallCount: 0, lastSignature: "" });
       this.store.updateChange(id, { phase });
     }
+    this.store.updateState(id, { instruction: instruction.trim() });
+    if (instruction.trim()) this.log(id, "status", `Rerun from ${PHASE_LABEL[phase]} with your instruction`, instruction.trim());
     this.resume(id);
   }
 
@@ -140,6 +185,7 @@ export class Engine {
       if (!change || change.status !== "queued") return;
       this.store.updateChange(id, { status: "running", error: "" });
       await this.ensureWorktree(id);
+      await this.prepareWorktree(id);
       await this.loop(id, abort.signal, slot);
     } catch (err) {
       if (err instanceof Interrupted || slot.reason) {
@@ -188,22 +234,81 @@ export class Engine {
     return git(cwd, ["rev-parse", "HEAD"]);
   }
 
+  /**
+   * Makes the worktree ready for an OpenSpec-driven run: OpenSpec initialized (when the setup PR isn't merged yet),
+   * the change folder created, a rerun's archive undone, and a CodeGraph index built if CodeGraph is installed.
+   */
+  private async prepareWorktree(id: string) {
+    const { change, state } = this.ctx(id);
+    const cwd = change.worktreePath;
+    if (state.archiveCommit && change.phase !== "review") {
+      await git(cwd, [...COMMIT_ID, "revert", "--no-edit", state.archiveCommit]);
+      this.store.updateState(id, { archiveCommit: "" });
+      this.log(id, "status", "Reverted the OpenSpec archive commit for the rerun");
+    }
+    if (!isOpenSpecRepo(cwd)) {
+      // Base branch has no OpenSpec yet. Reuse the setup branch when there is one, so this change's PR and the
+      // setup PR carry the same commit instead of conflicting copies of openspec/.
+      const setupBranch = await git(cwd, ["rev-parse", "--verify", "--quiet", `refs/heads/${SETUP_BRANCH}`]).catch(() => "");
+      if (setupBranch) {
+        await git(cwd, [...COMMIT_ID, "merge", "--no-edit", "-q", SETUP_BRANCH]);
+        this.log(id, "status", `Merged ${SETUP_BRANCH} (OpenSpec setup) into this branch`, "Its PR isn't merged into the base branch yet.");
+      } else if (await ensureOpenSpec(cwd)) {
+        await this.commit(cwd, `specloop(${change.slug}): openspec init`);
+        this.log(id, "status", "Initialized OpenSpec in this branch", "Run the project setup to add it to the base branch.");
+      }
+    }
+    await ensureChange(cwd, change.slug);
+    const pipeline = change.pipeline;
+    const realAgents = [...Object.values(pipeline.phases), pipeline.loop.escalation].some((c) => c && c.agent !== "fake");
+    const codegraph = realAgents ? (await toolStatus()).find((t) => t.id === "codegraph") : undefined;
+    if (codegraph?.installed && !existsSync(join(cwd, ".codegraph"))) {
+      this.log(id, "command", "Indexing the code with CodeGraph");
+      await exec("codegraph", ["init", "-y", "--local-only", "."], { cwd, timeoutMs: 10 * 60_000 }).then(
+        () => this.log(id, "status", "CodeGraph index ready"),
+        (e: Error) => this.log(id, "warning", "CodeGraph indexing failed; agents will work without it", e.message),
+      );
+    }
+  }
+
   private async loop(id: string, signal: AbortSignal, slot: { reason?: "pause" | "cancel" }) {
     for (;;) {
       if (slot.reason) throw new Interrupted(slot.reason);
       const { change, state, project } = this.ctx(id);
       const pipeline = change.pipeline;
+      const cap = pipeline.loop.maxCostUsd;
+      if (cap && change.costUsd - state.costCapBase >= cap)
+        throw new Halt("needs_attention", `Spent $${change.costUsd.toFixed(2)}, past the $${cap.toFixed(2)} cost cap. Resume to allow another $${cap.toFixed(2)}.`);
 
       switch (change.phase) {
-        case "propose":
+        case "explore":
+          await this.agentPhase(id, "explore", pipeline.phases.explore, signal);
+          await this.commit(change.worktreePath, `specloop(${change.slug}): explore`);
+          this.store.updateChange(id, { phase: "propose" });
+          throw new Halt("awaiting_approval", "Exploration ready: read it, answer its open questions if you like, then continue to the proposal");
+
+        case "propose": {
+          const revision = !!state.feedback;
+          await this.agentPhase(id, "propose", pipeline.phases.propose, signal);
+          this.store.updateState(id, { feedback: "" });
+          await this.commit(change.worktreePath, `specloop(${change.slug}): ${revision ? "revise proposal" : "propose"}`);
+          this.store.updateChange(id, { phase: "design" });
+          if (pipeline.loop.proposalGate && !state.proposalApproved)
+            throw new Halt("awaiting_approval", "Proposal ready: accept it, edit it, or ask for changes");
+          break;
+        }
+
         case "design":
-          await this.agentPhase(id, change.phase, pipeline.phases[change.phase], signal);
-          await this.commit(change.worktreePath, `specloop(${change.slug}): ${change.phase}`);
-          this.store.updateChange(id, { phase: change.phase === "propose" ? "design" : "tasks" });
+          if (pipeline.loop.proposalGate && !state.proposalApproved)
+            throw new Halt("awaiting_approval", "Proposal ready: accept it, edit it, or ask for changes");
+          await this.agentPhase(id, "design", pipeline.phases.design, signal);
+          await this.commit(change.worktreePath, `specloop(${change.slug}): design`);
+          this.store.updateChange(id, { phase: "tasks" });
           break;
 
         case "tasks": {
           await this.agentPhase(id, "tasks", pipeline.phases.tasks, signal);
+          await this.validateSpec(id, signal);
           await this.commit(change.worktreePath, `specloop(${change.slug}): tasks`);
           this.store.updateChange(id, { phase: "tests" });
           if (pipeline.loop.approvalGate && !state.tasksApproved)
@@ -260,6 +365,7 @@ export class Engine {
           const blocking = out.issues.filter((i) => i.severity === "blocking");
           if (out.verdict === "approve" || blocking.length === 0) {
             this.store.updateChange(id, { phase: "review" });
+            await this.archive(id);
             throw new Halt("done", `Done: all acceptance tests pass and review approved. Branch ${change.branch}`);
           }
           this.store.updateState(id, {
@@ -271,6 +377,41 @@ export class Engine {
           break;
         }
       }
+    }
+  }
+
+  /** `openspec validate --strict` gate. Invalid specs go back to the tasks agent up to twice, then to a human. */
+  private async validateSpec(id: string, signal: AbortSignal) {
+    for (let attempt = 0; ; attempt++) {
+      const { change } = this.ctx(id);
+      const v = await validateChange(change.worktreePath, change.slug);
+      if (v.valid) {
+        this.store.updateState(id, { feedback: "" });
+        this.log(id, "status", "OpenSpec validation passed");
+        return;
+      }
+      this.log(id, "warning", `OpenSpec validation failed (${v.issues.length} issue${v.issues.length === 1 ? "" : "s"})`, v.issues.join("\n"));
+      if (attempt >= 2) {
+        this.store.updateState(id, { feedback: "" });
+        throw new Halt("needs_attention", "The spec does not pass `openspec validate --strict`; see Activity for the issues");
+      }
+      this.store.updateState(id, {
+        feedback: `\`openspec validate ${change.slug} --strict\` failed. Fix every issue in the change's artifacts (proposal, specs, design, tasks), then return the tasks again:\n${v.issues.map((i) => `- ${i}`).join("\n")}`,
+      });
+      await this.agentPhase(id, "tasks", change.pipeline.phases.tasks, signal);
+    }
+  }
+
+  /** Archives the OpenSpec change on success so the branch carries the updated specs. Never fails the change. */
+  private async archive(id: string) {
+    const { change } = this.ctx(id);
+    try {
+      await archiveChange(change.worktreePath, change.slug);
+      const commit = await this.commit(change.worktreePath, `specloop(${change.slug}): openspec archive`);
+      this.store.updateState(id, { archiveCommit: commit });
+      this.log(id, "status", "Archived the OpenSpec change", "Spec deltas were applied to openspec/specs.");
+    } catch (e) {
+      this.log(id, "warning", "OpenSpec archive failed; the change is done but not archived", e instanceof Error ? e.message : String(e));
     }
   }
 
@@ -322,14 +463,14 @@ export class Engine {
 
     for (let i = 1; i <= runs; i++) {
       const junit = state.junitPath ? join(cwd, state.junitPath) : "";
-      if (junit) await rm(junit, { force: true });
+      if (junit) await rm(junit, { force: true, recursive: true });
       this.log(id, "test", `Test run ${i}/${runs}`, `$ ${state.testCommand}`, pr.id);
       const r = await sh(state.testCommand, { cwd, signal, timeoutMs: TEST_TIMEOUT_MS });
       if (signal.aborted) throw new Interrupted(this.active.get(id)?.reason ?? "pause");
       let results: TestCaseResult[] = [];
       if (junit && existsSync(junit)) {
-        results = parseJUnit(await readFile(junit, "utf8"));
-        await rm(junit, { force: true });
+        results = await readReports(junit);
+        await rm(junit, { force: true, recursive: true });
       }
       if (!results.length) results = [{ name: "(suite)", status: r.code === 0 ? "passed" : "failed", message: r.code ? tail(r.output, 800) : undefined }];
       const failed = results.filter((t) => t.status === "failed");
@@ -406,6 +547,20 @@ export class Engine {
     return false;
   }
 
+  /**
+   * The spec phases (explore → propose → design → tasks) continue one agent session when consecutive phases use the
+   * same agent and model, so later phases don't re-read the code the earlier ones already studied.
+   */
+  private specSession(id: string, phase: AgentPhase, cfg: AgentConfig): string | undefined {
+    if (!SPEC_CHAIN.includes(phase) || phase === "explore" || cfg.agent === "fake") return undefined;
+    const prev = this.store
+      .listRuns(id)
+      .filter((r) => r.status === "succeeded" && r.sessionId)
+      .at(-1);
+    if (!prev || !SPEC_CHAIN.includes(prev.phase as AgentPhase) || prev.agent !== cfg.agent || prev.model !== cfg.model) return undefined;
+    return prev.sessionId;
+  }
+
   private async agentPhase<P extends AgentPhase>(
     id: string,
     phase: P,
@@ -420,7 +575,10 @@ export class Engine {
     const run = this.store.startRun({ changeId: id, phase, iteration: change.iteration, agent: cfg.agent, model: cfg.model, effort: cfg.effort });
     this.log(id, "status", `${PHASE_LABEL[phase]} started`, `${cfg.agent}${cfg.model ? ` · ${cfg.model}` : ""} · effort ${cfg.effort}`, run.id);
 
-    const prompt = buildPrompt(phase, { project, change, state, decisions, baseCommit: change.baseCommit });
+    const guide = await openspecGuide(phase, change.worktreePath, change.slug);
+    const resumeSessionId = this.specSession(id, phase, cfg);
+    if (resumeSessionId) this.log(id, "status", "Continuing the previous spec session", "Keeps what the agent already read, instead of exploring the code again.", run.id);
+    const prompt = buildPrompt(phase, { project, change, state, decisions, baseCommit: change.baseCommit, guide });
     const exec = async () => {
       let lastErr: unknown;
       // One retry for transient/parse failures; a second failure is real.
@@ -431,6 +589,8 @@ export class Engine {
             cwd: change.worktreePath,
             additionalDirectories: project.extraRepos,
             systemPrompt: SYSTEM_PROMPT,
+            // A failed resume (e.g. the session is gone) falls back to a fresh session on the retry.
+            resumeSessionId: attempt === 1 ? resumeSessionId : undefined,
             prompt: attempt === 1 ? prompt : `${prompt}\n\nYour previous attempt failed: ${String((lastErr as Error)?.message ?? lastErr)}. Make sure to finish with valid JSON.`,
             outputSchema: outputJsonSchema(phase),
             config: cfg,
@@ -472,6 +632,34 @@ export class Engine {
   }
 }
 
+const SPEC_CHAIN: AgentPhase[] = ["explore", "propose", "design", "tasks"];
+
+/**
+ * What OpenSpec tells each phase: authoring instructions (with the project's context and rules from
+ * openspec/config.yaml) for spec phases, apply instructions for implementation, and the project context otherwise.
+ */
+async function openspecGuide(phase: AgentPhase, cwd: string, slug: string): Promise<string> {
+  switch (phase) {
+    case "propose":
+      return artifactInstructions(cwd, "proposal", slug);
+    case "design":
+      return (await Promise.all([artifactInstructions(cwd, "specs", slug), artifactInstructions(cwd, "design", slug)])).filter(Boolean).join("\n\n");
+    case "tasks":
+      return artifactInstructions(cwd, "tasks", slug);
+    case "implement":
+      return applyInstructions(cwd, slug);
+    default:
+      return projectContext(cwd, slug);
+  }
+}
+
+/** A report file, or every .xml/.trx report in a folder (one per test project). */
+async function readReports(path: string): Promise<TestCaseResult[]> {
+  if (!(await stat(path)).isDirectory()) return parseTestReport(await readFile(path, "utf8"));
+  const files = (await readdir(path, { recursive: true })).filter((f) => /\.(xml|trx)$/i.test(f)).sort();
+  return (await Promise.all(files.map(async (f) => parseTestReport(await readFile(join(path, f), "utf8"))))).flat();
+}
+
 function summarize(phase: AgentPhase, o: unknown): string {
   const out = o as Record<string, unknown>;
   switch (phase) {
@@ -486,7 +674,7 @@ function summarize(phase: AgentPhase, o: unknown): string {
   }
 }
 
-export function newChangeRow(project: Project, title: string, request: string, pipeline: Change["pipeline"]) {
+export function newChangeRow(project: Project, title: string, request: string, pipeline: Change["pipeline"], explore = false) {
   const now = Date.now();
   return {
     id: Math.random().toString(36).slice(2, 12),
@@ -495,7 +683,8 @@ export function newChangeRow(project: Project, title: string, request: string, p
     title,
     request,
     status: "queued" as const,
-    phase: "propose" as const,
+    phase: explore ? ("explore" as const) : ("propose" as const),
+    explore,
     iteration: 0,
     pipeline,
     state: emptyState() as EngineState,

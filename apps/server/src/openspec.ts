@@ -1,0 +1,99 @@
+import { existsSync } from "node:fs";
+import { readdir, readFile, writeFile } from "node:fs/promises";
+import { join } from "node:path";
+import { exec, sh } from "./shell.js";
+
+/** Agents OpenSpec writes skills/commands for. */
+const OPENSPEC_TOOLS = "claude,codex";
+const T = 2 * 60_000;
+
+export const openspecChangeDir = (slug: string) => `openspec/changes/${slug}`;
+
+export const isOpenSpecRepo = (cwd: string) => existsSync(join(cwd, "openspec", "config.yaml"));
+
+/** Runs `openspec init` unless the repo already has OpenSpec. Returns true if it initialized. */
+export async function ensureOpenSpec(cwd: string): Promise<boolean> {
+  if (isOpenSpecRepo(cwd)) return false;
+  await exec("openspec", ["init", "--tools", OPENSPEC_TOOLS, "--no-animation", "."], { cwd, timeoutMs: T }).catch((e: Error & { code?: string }) => {
+    if (e.code === "ENOENT") throw new Error("OpenSpec CLI not found. Run the project setup, or: npm install -g @fission-ai/openspec@latest");
+    throw e;
+  });
+  return true;
+}
+
+/** Creates the OpenSpec change folder if it doesn't exist yet. */
+export async function ensureChange(cwd: string, slug: string) {
+  if (existsSync(join(cwd, openspecChangeDir(slug)))) return;
+  await exec("openspec", ["new", "change", slug], { cwd, timeoutMs: T });
+}
+
+/** OpenSpec's own authoring instructions for one artifact (format, sections, where to write). */
+export async function artifactInstructions(cwd: string, artifact: "proposal" | "specs" | "design" | "tasks", slug: string) {
+  const out = await exec("openspec", ["instructions", artifact, "--change", slug], { cwd, timeoutMs: T }).catch(() => "");
+  return out.replace(/^- Generating instructions\.\.\.\s*/m, "").trim();
+}
+
+/** `openspec instructions apply`: how to implement this change, including the project context. */
+export async function applyInstructions(cwd: string, slug: string) {
+  const out = await exec("openspec", ["instructions", "apply", "--change", slug], { cwd, timeoutMs: T }).catch(() => "");
+  return out.replace(/^- Generating apply instructions\.\.\.\s*/m, "").trim();
+}
+
+/** Only the project context / rules section of the apply instructions (for test-writing and review). */
+export async function projectContext(cwd: string, slug: string) {
+  const apply = await applyInstructions(cwd, slug);
+  const m = apply.match(/### Project Context[^\n]*\n([\s\S]*?)(?=\n### |$)/);
+  return m ? `### Project context (from openspec/config.yaml)\n${m[1].trim()}` : "";
+}
+
+/** Adds a `context:` block to openspec/config.yaml when it has none, so every phase sees the stack. */
+export async function seedProjectContext(cwd: string, lines: string[]) {
+  const file = join(cwd, "openspec", "config.yaml");
+  if (!lines.length || !existsSync(file)) return false;
+  const yaml = await readFile(file, "utf8");
+  if (/^context:/m.test(yaml)) return false;
+  const block = `context: |\n${lines.map((l) => `  ${l}`).join("\n")}\n`;
+  const withBlock = yaml.replace(/^(schema:.*\n)/m, `$1\n${block}`);
+  await writeFile(file, withBlock !== yaml ? withBlock : `${yaml.trimEnd()}\n\n${block}`);
+  return true;
+}
+
+export interface ValidationResult {
+  valid: boolean;
+  issues: string[];
+}
+
+export async function validateChange(cwd: string, slug: string): Promise<ValidationResult> {
+  const r = await sh(`openspec validate ${slug} --strict --json --no-interactive`, { cwd, timeoutMs: T });
+  try {
+    const j = JSON.parse(r.stdout) as { items: { valid: boolean; issues: { level: string; path: string; message: string }[] }[] };
+    const item = j.items[0];
+    return { valid: !!item?.valid, issues: (item?.issues ?? []).map((i) => `${i.level} ${i.path}: ${i.message}`) };
+  } catch {
+    return { valid: r.code === 0, issues: r.code === 0 ? [] : [r.output.trim().slice(-2000)] };
+  }
+}
+
+/** Archives the change: applies its spec deltas to openspec/specs and moves it under changes/archive. */
+export async function archiveChange(cwd: string, slug: string) {
+  return exec("openspec", ["archive", slug, "-y"], { cwd, timeoutMs: T });
+}
+
+/** Where the change's documents are now: the active folder, or its archived copy. */
+export async function changeDocsDir(cwd: string, slug: string): Promise<string | null> {
+  const active = join(cwd, openspecChangeDir(slug));
+  if (existsSync(active)) return active;
+  const archive = join(cwd, "openspec", "changes", "archive");
+  if (!existsSync(archive)) return null;
+  const hit = (await readdir(archive)).filter((d) => d.endsWith(`-${slug}`)).sort().pop();
+  return hit ? join(archive, hit) : null;
+}
+
+/** Pathspecs that hide OpenSpec documents and its generated agent files from code diffs. */
+export const SPEC_DIFF_EXCLUDES = [
+  ":(exclude)openspec",
+  ":(exclude,glob).claude/skills/openspec-*/**",
+  ":(exclude,glob).claude/commands/opsx/**",
+  ":(exclude,glob).agents/skills/openspec-*/**",
+  ":(exclude,glob).agents/skills/.openspec-target",
+];

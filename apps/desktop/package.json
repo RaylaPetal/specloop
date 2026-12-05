@@ -1,0 +1,30 @@
+{
+  "name": "@specloop/desktop",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Specloop desktop app: the Specloop server and UI in an Electron window.",
+  "homepage": "https://github.com/RaylaPetal/specloop",
+  "author": {
+    "name": "Specloop",
+    "email": ""
+  },
+  "type": "module",
+  "scripts": {
+    "stage": "node scripts/stage.mjs",
+    "start": "node scripts/stage.mjs && electron-builder install-app-deps && electron stage",
+    "dist": "node scripts/stage.mjs && electron-builder --publish never",
+    "release": "node scripts/stage.mjs && electron-builder --publish always -c.publish.provider=github -c.publish.releaseType=draft",
+    "typecheck": "tsc -p ."
+  },
+  "devDependencies": {
+    "@types/node": "^22.20.7",
+    "electron": "45.6.1",
+    "electron-builder": "26.18.0",
+    "esbuild": "0.28.2",
+    "typescript": "^5.9.3"
+  },
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/RaylaPetal/specloop.git"
+  }
+}

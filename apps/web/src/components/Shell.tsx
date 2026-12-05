@@ -1,7 +1,8 @@
 import { Link, Outlet } from "@tanstack/react-router";
 import { useQuery } from "@tanstack/react-query";
-import { FolderGit2, LayoutGrid, SlidersHorizontal } from "lucide-react";
+import { Bell, BellOff, FolderGit2, LayoutGrid, SlidersHorizontal } from "lucide-react";
 import { api } from "../api";
+import { useChangeNotifications } from "../notifications";
 import { AGENT_LABEL } from "./status";
 import { cn } from "./ui";
 
@@ -22,6 +23,7 @@ const NAV = [
 
 export function Shell() {
   const { data: agents } = useQuery({ queryKey: ["agents"], queryFn: api.agents, staleTime: 60_000 });
+  const notify = useChangeNotifications();
   return (
     <div className="flex h-full flex-col md:flex-row">
       <aside className="flex shrink-0 items-center gap-4 border-b border-rule bg-sheet px-3 py-2 md:w-52 md:flex-col md:items-stretch md:gap-0 md:border-b-0 md:border-r md:py-4">
@@ -52,6 +54,21 @@ export function Shell() {
                 </span>
               </div>
             ))}
+          {notify.permission === "default" && (
+            <button onClick={() => void notify.request()} className="mt-1 flex items-center gap-2 text-draft hover:underline" title="Get a desktop notification when a change needs you or finishes">
+              <Bell size={13} /> Turn on notifications
+            </button>
+          )}
+          {notify.permission === "granted" && (
+            <p className="mt-1 flex items-center gap-2 text-ink-faint" title="You get a desktop notification when a change needs you or finishes">
+              <Bell size={13} /> Notifications on
+            </p>
+          )}
+          {notify.permission === "denied" && (
+            <p className="mt-1 flex items-center gap-2 text-ink-faint" title="Allow notifications for this site in your browser settings to turn them on">
+              <BellOff size={13} /> Notifications blocked
+            </p>
+          )}
           <p className="pt-2 text-ink-faint">Runs on this machine only.</p>
         </div>
       </aside>

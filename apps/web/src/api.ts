@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import type {
+  ChangedFile,
   AgentAvailability,
   AgentEvent,
   Change,
@@ -9,6 +10,9 @@ import type {
   PipelineConfig,
   Project,
   StreamMessage,
+  ModelCatalog,
+  ToolId,
+  ToolStatus,
 } from "@specloop/shared";
 
 async function req<T>(method: string, path: string, body?: unknown): Promise<T> {
@@ -23,7 +27,7 @@ async function req<T>(method: string, path: string, body?: unknown): Promise<T> 
   return data as T;
 }
 
-export type ProjectInput = Omit<Project, "id" | "createdAt">;
+export type ProjectInput = Omit<Project, "id" | "createdAt" | "setup">;
 export interface Settings {
   pipeline: PipelineConfig;
   editor: string;
@@ -31,21 +35,32 @@ export interface Settings {
 
 export const api = {
   agents: () => req<AgentAvailability[]>("GET", "/agents"),
+  models: () => req<ModelCatalog>("GET", "/models"),
   settings: () => req<Settings>("GET", "/settings"),
   saveSettings: (s: Partial<Settings>) => req<Settings>("PUT", "/settings", s),
   projects: () => req<Project[]>("GET", "/projects"),
   createProject: (p: Partial<ProjectInput>) => req<Project>("POST", "/projects", p),
   updateProject: (id: string, p: Partial<ProjectInput>) => req<Project>("PATCH", `/projects/${id}`, p),
   deleteProject: (id: string) => req("DELETE", `/projects/${id}`),
+  rerunSetup: (id: string) => req<Project>("POST", `/projects/${id}/setup`),
+  tools: (fresh = false) => req<ToolStatus[]>("GET", `/tools${fresh ? "?fresh=1" : ""}`),
+  installTool: (id: ToolId) => req<ToolStatus>("POST", `/tools/${id}/install`),
+  demo: () => req<{ projectId: string; changeId: string }>("POST", "/demo"),
   changes: () => req<Change[]>("GET", "/changes"),
-  createChange: (c: { projectId: string; title: string; request: string; pipeline?: PipelineConfig }) =>
+  createChange: (c: { projectId: string; title: string; request: string; pipeline?: PipelineConfig; explore?: boolean }) =>
     req<Change>("POST", "/changes", c),
   change: (id: string) => req<ChangeDetail>("GET", `/changes/${id}`),
   docs: (id: string) => req<Record<string, string>>("GET", `/changes/${id}/docs`),
-  diff: (id: string, run?: string) => req<string>("GET", `/changes/${id}/diff${run ? `?run=${run}` : ""}`),
+  diff: (id: string, o: { run?: string; file?: string } = {}) =>
+    req<string>("GET", `/changes/${id}/diff?${new URLSearchParams(Object.entries(o).filter(([, v]) => v) as [string, string][])}`),
+  files: (id: string) => req<ChangedFile[]>("GET", `/changes/${id}/files`),
   action: (id: string, action: "pause" | "resume" | "cancel" | "approve", body?: unknown) =>
     req<Change>("POST", `/changes/${id}/${action}`, body ?? {}),
-  retry: (id: string, phase: Phase) => req<Change>("POST", `/changes/${id}/retry`, { phase }),
+  requestChanges: (id: string, feedback: string) => req<Change>("POST", `/changes/${id}/request-changes`, { feedback }),
+  saveDoc: (id: string, file: string, content: string) => req("PUT", `/changes/${id}/docs`, { file, content }),
+  retry: (id: string, phase: Phase, instruction = "") => req<Change>("POST", `/changes/${id}/retry`, { phase, instruction }),
+  applyToBase: (id: string) => req<{ base: string; checkout: string; files: string[]; change: Change }>("POST", `/changes/${id}/apply`),
+  openPr: (id: string) => req<{ url: string; created: boolean; change: Change }>("POST", `/changes/${id}/pr`),
   deleteChange: (id: string, deleteBranch: boolean) => req("DELETE", `/changes/${id}?deleteBranch=${deleteBranch ? 1 : 0}`),
   override: (id: string, text: string) => req("POST", `/decisions/${id}/override`, { text }),
   open: (body: { changeId?: string; projectId?: string; file?: string }) => req("POST", "/open", body),
