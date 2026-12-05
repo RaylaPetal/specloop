@@ -49,12 +49,11 @@ jobs:
           cd apps/desktop
           npm pkg set version="${GITHUB_REF_NAME#v}"
 
-      - name: Build installers
+      # Optional code signing. A secret that isn't set reaches the job as an empty string, and electron-builder
+      # reads an empty CSC_LINK as a path (the current folder), so only the secrets that exist are exported.
+      - name: Code signing secrets
         shell: bash
-        run: pnpm --filter @specloop/desktop ${{ github.ref_type == 'tag' && 'release' || 'dist' }}
         env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          # Optional code signing; builds unsigned when these secrets are absent.
           # macOS: Developer ID certificate (.p12, base64) and notarization credentials.
           CSC_LINK: ${{ secrets.MAC_CSC_LINK }}
           CSC_KEY_PASSWORD: ${{ secrets.MAC_CSC_KEY_PASSWORD }}
@@ -64,6 +63,18 @@ jobs:
           # Windows: code signing certificate (.pfx, base64).
           WIN_CSC_LINK: ${{ secrets.WIN_CSC_LINK }}
           WIN_CSC_KEY_PASSWORD: ${{ secrets.WIN_CSC_KEY_PASSWORD }}
+        run: |
+          for v in CSC_LINK CSC_KEY_PASSWORD APPLE_ID APPLE_APP_SPECIFIC_PASSWORD APPLE_TEAM_ID WIN_CSC_LINK WIN_CSC_KEY_PASSWORD; do
+            if [ -n "${!v}" ]; then
+              { echo "$v<<__EOF__"; echo "${!v}"; echo "__EOF__"; } >> "$GITHUB_ENV"
+            fi
+          done
+
+      - name: Build installers
+        shell: bash
+        run: pnpm --filter @specloop/desktop ${{ github.ref_type == 'tag' && 'release' || 'dist' }}
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Smoke test (Linux)
         if: runner.os == 'Linux'
