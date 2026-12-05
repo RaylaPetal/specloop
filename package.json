@@ -1,0 +1,14 @@
+{
+  "name": "specloop",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "pnpm -r --parallel --filter ./apps/* dev",
+    "build": "pnpm --filter @specloop/web build",
+    "start": "pnpm build && pnpm --filter @specloop/server start",
+    "typecheck": "pnpm -r typecheck",
+    "test": "pnpm --filter @specloop/server test",
+    "demo": "pnpm --filter @specloop/server demo"
+  },
+  "packageManager": "pnpm@10.28.0"
+}
