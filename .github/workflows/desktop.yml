@@ -1,5 +1,5 @@
 # Builds the Specloop desktop app on each platform.
-# - Push a tag like v0.2.0: builds everything and attaches the installers to a draft GitHub release.
+# - Push a tag like v0.2.0: builds everything, uploads the installers and publishes them as the latest GitHub release.
 # - Run it by hand (Actions → Desktop app → Run workflow): builds everything and uploads the installers as artifacts.
 name: Desktop app
 
@@ -12,7 +12,26 @@ permissions:
   contents: write
 
 jobs:
+  # The three builds run at once and electron-builder creates the draft release if it finds none, so they used to
+  # race and each make its own draft (installers split between them). Create it once, before they start.
+  draft:
+    if: github.ref_type == 'tag'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Create the draft release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          existing=$(gh api "repos/$GH_REPO/releases" --paginate --jq ".[] | select(.tag_name == \"$GITHUB_REF_NAME\") | .id")
+          if [ -z "$existing" ]; then
+            gh release create "$GITHUB_REF_NAME" --draft --verify-tag --title "${GITHUB_REF_NAME#v}" --notes ""
+          fi
+
   build:
+    needs: draft
+    # Also runs when `draft` was skipped (a manual run, not a tag).
+    if: ${{ !cancelled() && needs.draft.result != 'failure' }}
     strategy:
       fail-fast: false
       matrix:
@@ -94,3 +113,19 @@ jobs:
             apps/desktop/release/*.zip
             apps/desktop/release/*.exe
           if-no-files-found: error
+
+  # The builds upload into the draft, so nobody downloads a half-uploaded release. Once all three succeed, publish
+  # it as the latest release: installed apps update from it. If a build fails, the run fails and nothing is published.
+  publish:
+    needs: build
+    if: github.ref_type == 'tag'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Publish the release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          id=$(gh api "repos/$GH_REPO/releases" --paginate --jq ".[] | select(.tag_name == \"$GITHUB_REF_NAME\") | .id" | head -n1)
+          [ -n "$id" ] || { echo "No release for $GITHUB_REF_NAME"; exit 1; }
+          gh api -X PATCH "repos/$GH_REPO/releases/$id" -F draft=false -f make_latest=true --jq '.html_url'

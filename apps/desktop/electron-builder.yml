@@ -51,7 +51,8 @@ nsis:
   allowToChangeInstallationDirectory: true
   createDesktopShortcut: true
 
-# Used by `pnpm --filter @specloop/desktop release` (CI, on a version tag): installers go to a draft release.
+# Used by `pnpm --filter @specloop/desktop release` (CI, on a version tag): installers are uploaded into the draft
+# release the workflow creates first, and the workflow publishes it once every platform is built.
 publish:
   provider: github
   owner: RaylaPetal

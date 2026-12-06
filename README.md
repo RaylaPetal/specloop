@@ -43,8 +43,8 @@ pnpm desktop:dist   # installers for this platform in apps/desktop/release
 ```
 
 Linux gives an AppImage and a .deb, macOS a .dmg and a .zip, Windows an NSIS installer. Each platform builds on
-itself; `.github/workflows/desktop.yml` builds all three when you push a tag like `v0.2.0` (into a draft GitHub
-release) or when run by hand (as workflow artifacts). Before publishing, set `homepage` and `author.email` in
+itself; `.github/workflows/desktop.yml` builds all three when you push a tag like `v0.2.0` and, once all three
+succeed, publishes them as the latest GitHub release; run by hand, it uploads them as workflow artifacts. Before publishing, set `homepage` and `author.email` in
 `apps/desktop/package.json`.
 
 What the app does differently from `pnpm start`:
@@ -62,7 +62,7 @@ What the app does differently from `pnpm start`:
   **File → Check for updates…**. Windows, the AppImage and the .deb download the update in the background, then
   offer a restart, or install it on the next quit; while changes run, they only notify. macOS only installs updates
   into a signed app, so until the build is signed it points to the download page instead. Only published releases
-  count: publish the draft CI makes, and installed apps pick it up.
+  count; CI publishes each tagged release once all three platforms are built, and installed apps pick it up.
 
 Unsigned builds work, but macOS and Windows warn on first launch: on macOS right-click the app and choose **Open**
 (or `xattr -cr /Applications/Specloop.app`); on Windows choose **More info → Run anyway**. To sign, add the
