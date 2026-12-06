@@ -34,7 +34,7 @@ export async function pushAndOpenPr(store: Store, id: string): Promise<{ url: st
       title: change.title,
       body: () => buildPrBody(changeDetail(store, change)),
     });
-    store.updateChange(id, { prUrl: pr.url });
+    store.updateChange(id, { prUrl: pr.url, prState: "open" });
     store.addEvent(id, null, "status", pr.created ? "Pull request opened" : "Pushed to the open pull request", pr.url);
     return pr;
   } catch (e) {
@@ -94,6 +94,10 @@ function changeDetail(store: Store, change: Change): ChangeDetail {
     testRuns: store.listTestRuns(change.id),
     decisions: store.listDecisions(change.id),
     lockedFiles: store.getChangeRow(change.id)!.state.testFiles,
+    behind: null, // not used for the PR description
+    unpushed: false,
+    parent: change.parentId ? store.link(change.parentId) : null,
+    followUps: [],
   };
 }
 
@@ -161,6 +165,13 @@ export function buildPrBody({ change, runs, testRuns, decisions, lockedFiles }: 
     out.push("");
   }
 
-  out.push(`Full spec: OpenSpec change \`${change.slug}\` (proposal, delta specs, design, tasks) under \`openspec/changes/\`; delta specs are applied to \`openspec/specs/\` when archived.`, "", "---", "_Opened by Specloop._");
+  out.push(
+    change.specsLocal
+      ? `Full spec: OpenSpec change \`${change.slug}\` (proposal, delta specs, design, tasks), kept outside git (\`openspec/\` is ignored in this repository).`
+      : `Full spec: OpenSpec change \`${change.slug}\` (proposal, delta specs, design, tasks) under \`openspec/changes/\`; delta specs are applied to \`openspec/specs/\` when archived.`,
+    "",
+    "---",
+    "_Opened by Specloop._",
+  );
   return out.join("\n");
 }

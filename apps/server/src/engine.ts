@@ -1,7 +1,7 @@
 import PQueue from "p-queue";
 import { createHash } from "node:crypto";
 import { existsSync } from "node:fs";
-import { mkdir, readdir, readFile, rm, stat, writeFile } from "node:fs/promises";
+import { cp, mkdir, readdir, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import {
   AGENT_KINDS,
@@ -15,17 +15,36 @@ import {
   type Phase,
   type PhaseOutput,
   type Project,
+  type LastStep,
   type TestCaseResult,
 } from "@specloop/shared";
 import { adapters, AgentError, tail } from "./agents/index.js";
 import { emptyState, type EngineState } from "./db.js";
 import { failureSignature, parseTestReport } from "./junit.js";
-import { WORKTREES_DIR } from "./paths.js";
-import { applyInstructions, archiveChange, artifactInstructions, ensureChange, ensureOpenSpec, isOpenSpecRepo, projectContext, validateChange } from "./openspec.js";
+import { DOCS_DIR, WORKTREES_DIR } from "./paths.js";
+import {
+  applyInstructions,
+  archiveChange,
+  archivedName,
+  artifactInstructions,
+  changeDocsDir,
+  ensureChange,
+  ensureOpenSpec,
+  isOpenSpecRepo,
+  projectContext,
+  seedLocalSpecs,
+  specsIgnored,
+  syncLocalChange,
+  validateChange,
+  SPEC_DIFF_EXCLUDES,
+} from "./openspec.js";
 import { SETUP_BRANCH } from "./setup.js";
-import { buildPrompt, changeDir, SYSTEM_PROMPT } from "./prompts.js";
+import { behindBase } from "./sync.js";
+import { relatedCapabilities } from "./specs.js";
+import { readLimits } from "./limits.js";
+import { buildPrompt, changeDir, reviewFeedback, SYSTEM_PROMPT, type ParentContext } from "./prompts.js";
 import { outputJsonSchema, parseOutput } from "./schema.js";
-import { exec, git, sh } from "./shell.js";
+import { exec, git, gitRun, sh } from "./shell.js";
 import { toolStatus } from "./tools.js";
 import type { Store } from "./store.js";
 
@@ -61,14 +80,29 @@ export function slugify(s: string) {
 }
 
 export class Engine {
-  private changeQueue = new PQueue({ concurrency: Number(process.env.SPECLOOP_MAX_CHANGES ?? 3) });
+  // Sized by applyLimits(): Settings, or the SPECLOOP_MAX_* environment variables.
+  private changeQueue = new PQueue({ concurrency: 3 });
   private agentQueues = Object.fromEntries(
     AGENT_KINDS.map((k) => [k, new PQueue({ concurrency: Number(process.env[`SPECLOOP_MAX_${k.toUpperCase()}`] ?? (k === "fake" ? 10 : 2)) })]),
   ) as Record<AgentKind, PQueue>;
   private active = new Map<string, { abort: AbortController; reason?: "pause" | "cancel" }>();
+  private readonly steps = new Map<string, LastStep>();
   private queued = new Set<string>();
 
-  constructor(private store: Store) {}
+  constructor(private store: Store) {
+    this.applyLimits();
+  }
+
+  /**
+   * Resizes the queues to the current limits. Running work is never interrupted: a lower limit only holds back the
+   * next starts, and a higher one starts queued work right away.
+   */
+  applyLimits() {
+    const l = readLimits(this.store);
+    this.changeQueue.concurrency = l.changes.value;
+    this.agentQueues.claude.concurrency = l.claude.value;
+    this.agentQueues.codex.concurrency = l.codex.value;
+  }
 
   /** Re-queue anything that was mid-flight when the server stopped. */
   recover() {
@@ -115,10 +149,11 @@ export class Engine {
   }
 
   /** Lets a change stopped at a human checkpoint go on. Notes are the maintainer's answers to an exploration. */
-  approve(id: string, notes = "") {
+  async approve(id: string, notes = "") {
     const change = this.store.getChange(id);
     if (!change) return;
     const gate = gateOf(change);
+    if (gate === "sync") return this.continueSync(id);
     if (gate === "exploration") this.store.updateState(id, { exploreNotes: notes.trim() });
     else if (gate === "proposal") {
       this.store.updateState(id, { proposalApproved: true });
@@ -137,6 +172,7 @@ export class Engine {
     await writeFile(path, content.endsWith("\n") ? content : content + "\n");
     if (!(await git(change.worktreePath, ["status", "--porcelain", "--", path]))) return;
     await this.commit(change.worktreePath, `specloop(${change.slug}): ${file} edited by the maintainer`);
+    await this.syncSpecs(id);
     this.log(id, "file", `You edited ${file}`);
   }
 
@@ -174,6 +210,15 @@ export class Engine {
 
   private log(changeId: string, kind: Parameters<Store["addEvent"]>[2], title: string, body = "", runId: string | null = null) {
     this.store.addEvent(changeId, runId, kind, title, body);
+    if (kind === "tool" || kind === "command" || kind === "file") {
+      const detail = kind === "command" ? "" : body.split("\n")[0].trim();
+      this.steps.set(changeId, { kind, title: `${title}${detail ? ` ${detail}` : ""}`.slice(0, 200), at: Date.now() });
+    }
+  }
+
+  /** What the change's agent did last (a tool call, command or file edit), kept in memory for the board. */
+  lastStep(changeId: string): LastStep | null {
+    return this.steps.get(changeId) ?? null;
   }
 
   private async run(id: string) {
@@ -202,7 +247,240 @@ export class Engine {
       }
     } finally {
       this.active.delete(id);
+      await this.syncSpecs(id);
     }
+  }
+
+  /** Local specs (openspec/ git-ignored): mirrors the change's documents into the maintainer's checkout. */
+  private async syncSpecs(id: string) {
+    const change = this.store.getChange(id);
+    const project = change && this.store.getProject(change.projectId);
+    if (!change?.specsLocal || !project || change.specArchive || !change.worktreePath || !existsSync(change.worktreePath)) return;
+    await syncLocalChange(change.worktreePath, project.repoPath, change.slug).catch((e: Error) =>
+      this.log(id, "warning", "Could not copy the OpenSpec change into your checkout", e.message),
+    );
+  }
+
+  /**
+   * Archives the finished change's OpenSpec documents: applies its spec deltas to openspec/specs and moves it under
+   * openspec/changes/archive. Local specs are archived in the maintainer's checkout; otherwise on the change's branch.
+   */
+  /**
+   * The change's work reached the base branch: record it, archive its OpenSpec change, keep a copy of its documents
+   * and remove its worktree (only when it has no uncommitted edits). Each step is skipped when already done, so
+   * shipping again finishes whatever an earlier attempt couldn't.
+   */
+  async ship(id: string, how: "merged" | "committed" | "manual") {
+    const { change, project, state } = this.ctx(id);
+    if (change.status !== "done") throw new Error("Only finished changes can be shipped");
+    if (!change.shippedAt) {
+      this.store.updateChange(id, { shippedAt: Date.now() });
+      if (state.autoShipOff) this.store.updateState(id, { autoShipOff: false });
+      const why = { merged: "its pull request was merged", committed: `its edits were committed on ${project.baseBranch}`, manual: "marked by hand" }[how];
+      this.log(id, "status", "Shipped", `The change is in ${project.baseBranch}: ${why}.`);
+    }
+    if (!this.store.getChange(id)!.specArchive)
+      await this.archiveSpec(id).catch((e: Error) => this.log(id, "warning", "Couldn't archive the OpenSpec change on ship", `${e.message}\nArchive spec is still available.`));
+
+    const r = await this.removeWorktree(id);
+    this.store.updateChange(id, { shipNote: r.kept.length ? `Kept the worktree: it has uncommitted edits.\n${r.kept.join("\n")}` : "" });
+  }
+
+  /**
+   * Removes a finished change's worktree after keeping a copy of its OpenSpec documents. A worktree with the
+   * maintainer's uncommitted edits is kept; `kept` lists them. The branch always stays.
+   */
+  async removeWorktree(id: string): Promise<{ removed: boolean; kept: string[] }> {
+    const { change, project, state } = this.ctx(id);
+    if (this.active.has(id) || change.status === "running" || change.status === "queued") throw new Error("The change is running");
+    const wt = change.worktreePath;
+    if (!wt || !existsSync(wt)) return { removed: false, kept: [] };
+    const docs = await changeDocsDir(wt, change.slug);
+    if (docs) {
+      const keep = join(DOCS_DIR, id);
+      await rm(keep, { recursive: true, force: true });
+      await mkdir(DOCS_DIR, { recursive: true });
+      await cp(docs, keep, { recursive: true });
+    }
+    // Specloop's own leftovers (test reports, the CodeGraph index) don't count as the maintainer's edits.
+    const ours = [state.junitPath || project.junitPath, ".codegraph/", ".specloop-results/"].filter(Boolean).map((p) => p.replace(/^\.\//, ""));
+    const kept = (await git(wt, ["status", "--porcelain"]))
+      .split("\n")
+      .filter(Boolean)
+      .map((l) => l.slice(3))
+      .filter((f) => !ours.some((p) => f === p || f.startsWith(p.endsWith("/") ? p : `${p}/`)) && !f.startsWith("openspec/"));
+    if (kept.length) {
+      this.log(id, "warning", "Kept the worktree: it has uncommitted edits", `${wt}\n${kept.join("\n")}`);
+      return { removed: false, kept };
+    }
+    await git(project.repoPath, ["worktree", "remove", "--force", wt]).catch(() => rm(wt, { recursive: true, force: true }));
+    await git(project.repoPath, ["worktree", "prune"]).catch(() => {});
+    this.log(id, "status", "Removed the worktree", `${wt}\nThe branch ${change.branch} is kept; documents, diff and activity stay readable here.`);
+    return { removed: true, kept: [] };
+  }
+
+  /**
+   * Merges the base branch into the change's branch, then proves the acceptance tests again (verify only, no new
+   * review). On conflicts: `manual` leaves the merge in the worktree for the maintainer, `agent` hands it to the
+   * implement agent (not when locked tests conflict), `merge` refuses and changes nothing.
+   */
+  async syncWithBase(id: string, mode: "merge" | "manual" | "agent") {
+    const { change, project, state } = this.ctx(id);
+    if (this.active.has(id) || change.status === "running" || change.status === "queued") throw new Error("Pause the change before syncing it");
+    if (change.delivery === "shipped" || change.status === "cancelled") throw new Error("Shipped and cancelled changes aren't synced");
+    const behind = await behindBase(change, project);
+    if (!behind?.count) throw new Error(`Already up to date with ${project.baseBranch}`);
+    await this.ensureWorktree(id);
+    const cwd = this.ctx(id).change.worktreePath;
+    if (await git(cwd, ["status", "--porcelain", "--untracked-files=no"])) throw new Error(`The change's worktree has uncommitted edits. Commit or discard them first:\n${cwd}`);
+    const base = project.baseBranch;
+    const n = `${behind.count} commit${behind.count === 1 ? "" : "s"}`;
+    const baseHead = await git(cwd, ["rev-parse", base]);
+
+    if (!behind.conflicts.length) {
+      await git(cwd, [...COMMIT_ID, "merge", "--no-edit", "-m", `specloop(${change.slug}): sync with ${base}`, baseHead]);
+      this.store.updateState(id, { syncBase: baseHead });
+      this.log(id, "status", `Merged ${n} from ${base}`, "Verifying the acceptance tests again.");
+      return this.verifyAfterSync(id);
+    }
+    if (mode === "merge") throw new Error(`Merging ${base} conflicts in:\n${behind.conflicts.join("\n")}\nResolve it yourself or let the agent do it.`);
+    const locked = behind.conflicts.filter((f) => state.testFiles.includes(f));
+    if (mode === "agent" && locked.length) throw new Error(`The conflicts touch locked acceptance tests, which the agent may not edit:\n${locked.join("\n")}\nResolve them yourself.`);
+
+    // Leaves conflict markers in the worktree; exit 1 is the expected "conflicts" answer.
+    await gitRun(cwd, [...COMMIT_ID, "merge", "--no-commit", "--no-ff", baseHead]);
+    this.store.updateState(id, { syncBase: baseHead });
+    if (mode === "manual") {
+      this.store.updateChange(id, { syncConflicts: behind.conflicts, status: "awaiting_approval", phase: "verify", error: "" });
+      this.log(id, "status", `Merging ${n} from ${base}: resolve the conflicts`, `In ${cwd}:\n${behind.conflicts.join("\n")}\nCommit the merge, then continue.`);
+      return;
+    }
+    const subjects = await git(cwd, ["log", "--format=- %s", `HEAD..${base}`]).catch(() => "");
+    const mine = await git(cwd, ["log", "--format=- %s", `${base}..HEAD`]).catch(() => "");
+    this.store.updateState(id, {
+      verifyOnly: true,
+      lastSignature: "",
+      stallCount: 0,
+      feedback:
+        `The base branch ${base} was merged into this branch and conflicts in these files (conflict markers are in the worktree):\n` +
+        `${behind.conflicts.map((f) => `- ${f}`).join("\n")}\n\n` +
+        `Resolve every conflict keeping both sides' intent: this change's behaviour and the base branch's new work. ` +
+        `Remove all conflict markers. Don't edit the locked acceptance tests.\n\n` +
+        `This change's commits:\n${mine}\n\nNew on ${base}:\n${subjects}`,
+    });
+    this.store.updateChange(id, { phase: "implement", status: "queued", error: "", syncConflicts: [] });
+    this.log(id, "status", `Merging ${n} from ${base}: the implement agent resolves the conflicts`, behind.conflicts.join("\n"));
+    this.enqueue(id);
+  }
+
+  /**
+   * Sends the maintainer's pending diff comments (and an optional overall note) to the implement agent as a new
+   * round: implement, verify, review, without rerunning the spec steps. The round doesn't count against the
+   * automatic fix-round limit.
+   */
+  sendReview(id: string, note = "") {
+    const { change } = this.ctx(id);
+    if (this.active.has(id) || !["done", "awaiting_approval", "needs_attention"].includes(change.status))
+      throw new Error("Send a review when the change is done, waiting for you, or needs attention");
+    if (gateOf(change) && gateOf(change) !== "tasks") throw new Error("Finish the current checkpoint first");
+    if (change.delivery === "shipped") throw new Error("This change has shipped; start a follow-up instead");
+    if (!change.lockCommit) throw new Error("There's no code to review yet");
+    const pending = this.store.listComments(id).filter((c) => c.round === null);
+    if (!pending.length) throw new Error("Add at least one comment to the diff first");
+    const round = Math.max(0, ...this.store.listComments(id).map((c) => c.round ?? 0)) + 1;
+    this.store.stampComments(pending.map((c) => c.id), round);
+    this.store.updateState(id, {
+      feedback: reviewFeedback(note, pending),
+      reviewRound: round,
+      iterationBase: change.iteration,
+      lastSignature: "",
+      stallCount: 0,
+      verifyOnly: false,
+      escalated: false,
+    });
+    this.store.updateChange(id, { iteration: change.iteration + 1, phase: "implement", status: "queued", error: "" });
+    this.log(id, "status", `Review round ${round} sent`, `${pending.length} comment${pending.length === 1 ? "" : "s"}${note.trim() ? " and a note" : ""} for the implement agent.`);
+    this.enqueue(id);
+  }
+
+  /** "Resolved, continue" at the sync checkpoint: the maintainer committed the merge. */
+  private async continueSync(id: string) {
+    const { change } = this.ctx(id);
+    const cwd = change.worktreePath;
+    if ((await gitRun(cwd, ["rev-parse", "-q", "--verify", "MERGE_HEAD"])).code === 0)
+      throw new Error("The merge isn't committed yet. Resolve the conflicts, then commit the merge in the worktree.");
+    const markers = await gitRun(cwd, ["grep", "-l", "-E", "^(<<<<<<<|>>>>>>>) ", "--", ...change.syncConflicts]);
+    if (markers.code === 0) throw new Error(`Conflict markers are still in:\n${markers.stdout.trim()}`);
+    this.store.updateChange(id, { syncConflicts: [] });
+    this.log(id, "status", "Merge resolved", "Verifying the acceptance tests again.");
+    this.verifyAfterSync(id);
+  }
+
+  private verifyAfterSync(id: string) {
+    this.store.updateState(id, { verifyOnly: true, lastSignature: "", stallCount: 0, feedback: "" });
+    this.store.updateChange(id, { phase: "verify", status: "queued", error: "" });
+    this.enqueue(id);
+  }
+
+  /** Undoes shipping (it was premature). The archive stays; a removed worktree comes back from the branch when needed. */
+  unship(id: string) {
+    const { change } = this.ctx(id);
+    if (!change.shippedAt) return;
+    this.store.updateChange(id, { shippedAt: null, shipNote: "" });
+    // Otherwise the watcher would ship it again on its next pass.
+    this.store.updateState(id, { autoShipOff: true });
+    this.log(id, "status", "Marked as not shipped", "Automatic shipping is off for this change until you ship it again.");
+  }
+
+  async archiveSpec(id: string): Promise<string> {
+    const { change, project } = this.ctx(id);
+    if (change.status !== "done") throw new Error("Only finished changes can be archived");
+    if (change.specArchive) return change.specArchive;
+    if (!(change.specsLocal || (await specsIgnored(project.repoPath)))) {
+      const done = await archivedName(change.worktreePath, change.slug);
+      if (done && !existsSync(join(change.worktreePath, changeDir(change)))) {
+        this.store.updateChange(id, { specArchive: done });
+        return done;
+      }
+      await this.archive(id);
+      const after = this.store.getChange(id)!;
+      if (!after.specArchive) throw new Error("OpenSpec archive failed; see Activity for the details");
+      return after.specArchive;
+    }
+    this.store.updateChange(id, { specsLocal: true });
+    const repo = project.repoPath;
+    if (!(await archivedName(repo, change.slug)) || existsSync(join(repo, changeDir(change)))) {
+      if (!(await syncLocalChange(change.worktreePath, repo, change.slug))) throw new Error("The change's OpenSpec documents were not found in its worktree");
+      await archiveChange(repo, change.slug);
+    }
+    const name = await archivedName(repo, change.slug);
+    this.store.updateChange(id, { specArchive: name });
+    this.log(id, "status", "Archived the OpenSpec change in your checkout", `${join(repo, "openspec/changes/archive", name)}\nSpec deltas were applied to ${join(repo, "openspec/specs")}. Nothing was committed.`);
+    return name;
+  }
+
+  /** What a follow-up's agents are told about the change it follows up on. */
+  private async parentContext(change: Change, project: Project): Promise<ParentContext | undefined> {
+    const parent = change.parentId ? this.store.getChange(change.parentId) : null;
+    if (!parent) return undefined;
+    const files = parent.branch && parent.baseCommit
+      ? (await git(project.repoPath, ["diff", "--name-only", parent.baseCommit, parent.branch, "--", ".", ...SPEC_DIFF_EXCLUDES]).catch(() => "")).split("\n").filter(Boolean)
+      : [];
+    const archived = parent.specArchive && join("openspec/changes/archive", parent.specArchive);
+    const docs = archived
+      ? parent.specsLocal
+        ? `archived in the maintainer's checkout, \`${join(project.repoPath, archived)}/\` (read it there)`
+        : `archived at \`${archived}/\` ${parent.delivery === "shipped" ? "on the base branch" : `on branch \`${parent.branch}\``}`
+      : parent.specsLocal
+        ? `\`${join(project.repoPath, changeDir(parent))}/\` in the maintainer's checkout (read it there)`
+        : `\`${changeDir(parent)}/\` on branch \`${parent.branch}\``;
+    return {
+      title: parent.title,
+      summary: this.store.lastSummary(parent.id),
+      files,
+      docs,
+      onParentBranch: parent.delivery !== "shipped" && !!change.baseCommit && !!parent.branch && (await git(project.repoPath, ["merge-base", "--is-ancestor", change.baseCommit, parent.branch]).then(() => true, () => false)),
+    };
   }
 
   private ctx(id: string) {
@@ -220,12 +498,16 @@ export class Engine {
     await mkdir(WORKTREES_DIR, { recursive: true });
     const path = join(WORKTREES_DIR, change.id);
     const branch = change.branch || `specloop/${change.slug}-${change.id.slice(0, 4)}`;
-    const base = await git(project.repoPath, ["rev-parse", project.baseBranch]);
+    // A follow-up of an unshipped change builds on that change's branch; otherwise on the base branch.
+    const parent = change.parentId ? this.store.getChange(change.parentId) : null;
+    const fromParent = !!parent?.branch && parent.delivery !== "shipped" && (await git(project.repoPath, ["rev-parse", "--verify", "--quiet", `refs/heads/${parent.branch}`]).then(() => true, () => false));
+    const from = fromParent ? parent!.branch : project.baseBranch;
+    const base = await git(project.repoPath, ["rev-parse", from]);
     const branchExists = await git(project.repoPath, ["rev-parse", "--verify", "--quiet", `refs/heads/${branch}`]).then(() => true, () => false);
     await git(project.repoPath, ["worktree", "prune"]);
     await git(project.repoPath, branchExists ? ["worktree", "add", path, branch] : ["worktree", "add", "-b", branch, path, base]);
     this.store.updateChange(id, { worktreePath: path, branch, baseCommit: change.baseCommit || base });
-    this.log(id, "status", "Worktree ready", `${path}\nbranch ${branch} from ${project.baseBranch} @ ${base.slice(0, 8)}`);
+    this.log(id, "status", "Worktree ready", `${path}\nbranch ${branch} from ${from} @ ${base.slice(0, 8)}${fromParent ? ` (the change it follows up on; delivering this one delivers that one too)` : ""}`);
   }
 
   private async commit(cwd: string, message: string): Promise<string> {
@@ -239,14 +521,29 @@ export class Engine {
    * the change folder created, a rerun's archive undone, and a CodeGraph index built if CodeGraph is installed.
    */
   private async prepareWorktree(id: string) {
-    const { change, state } = this.ctx(id);
+    const { change, state, project } = this.ctx(id);
     const cwd = change.worktreePath;
-    if (state.archiveCommit && change.phase !== "review") {
+    if (state.archiveCommit && change.phase !== "review" && !state.verifyOnly) {
       await git(cwd, [...COMMIT_ID, "revert", "--no-edit", state.archiveCommit]);
       this.store.updateState(id, { archiveCommit: "" });
+      this.store.updateChange(id, { specArchive: "" });
       this.log(id, "status", "Reverted the OpenSpec archive commit for the rerun");
     }
-    if (!isOpenSpecRepo(cwd)) {
+    const local = await specsIgnored(project.repoPath);
+    if (local !== change.specsLocal) this.store.updateChange(id, { specsLocal: local });
+    if (local) {
+      // openspec/ is git-ignored, so the worktree has no specs: work from the maintainer's own.
+      if (change.specArchive && !state.verifyOnly) {
+        this.store.updateChange(id, { specArchive: "" });
+        this.log(id, "warning", "This change's spec was already archived in your checkout", "The rerun works on a fresh copy in openspec/changes; archive it again when it's done.");
+      }
+      if (!isOpenSpecRepo(cwd)) {
+        if (isOpenSpecRepo(project.repoPath)) {
+          await seedLocalSpecs(project.repoPath, cwd);
+          this.log(id, "status", "Copied your OpenSpec specs into the worktree", `openspec/ is git-ignored in ${project.repoPath}; the change's documents are kept in sync with your checkout.`);
+        } else await ensureOpenSpec(cwd);
+      }
+    } else if (!isOpenSpecRepo(cwd)) {
       // Base branch has no OpenSpec yet. Reuse the setup branch when there is one, so this change's PR and the
       // setup PR carry the same commit instead of conflicting copies of openspec/.
       const setupBranch = await git(cwd, ["rev-parse", "--verify", "--quiet", `refs/heads/${SETUP_BRANCH}`]).catch(() => "");
@@ -258,7 +555,9 @@ export class Engine {
         this.log(id, "status", "Initialized OpenSpec in this branch", "Run the project setup to add it to the base branch.");
       }
     }
-    await ensureChange(cwd, change.slug);
+    // A verify-only pass (after a sync) keeps the archived spec as it is; recreating the change folder would leave a
+    // stray, uncommitted openspec/changes/<slug>/ behind.
+    if (!state.verifyOnly) await ensureChange(cwd, change.slug);
     const pipeline = change.pipeline;
     const realAgents = [...Object.values(pipeline.phases), pipeline.loop.escalation].some((c) => c && c.agent !== "fake");
     const codegraph = realAgents ? (await toolStatus()).find((t) => t.id === "codegraph") : undefined;
@@ -345,6 +644,7 @@ export class Engine {
             feedback: violations.length
               ? `You modified LOCKED test files (${violations.join(", ")}). They were reverted. Fix the implementation instead.`
               : "",
+            reviewRound: 0,
           });
           this.store.updateChange(id, { phase: "verify" });
           break;
@@ -352,6 +652,13 @@ export class Engine {
 
         case "verify": {
           const ok = await this.verify(id, signal);
+          if (ok && state.verifyOnly) {
+            // After a Sync with base: the change was already reviewed; passing again is all it needs.
+            this.store.updateState(id, { verifyOnly: false });
+            this.store.updateChange(id, { phase: "review" });
+            throw new Halt("done", `Done: synced with ${project.baseBranch} and every acceptance test passes again`);
+          }
+          if (state.verifyOnly) this.store.updateState(id, { verifyOnly: false });
           if (ok) {
             this.store.updateChange(id, { phase: "review" });
             break;
@@ -405,10 +712,15 @@ export class Engine {
   /** Archives the OpenSpec change on success so the branch carries the updated specs. Never fails the change. */
   private async archive(id: string) {
     const { change } = this.ctx(id);
+    if (change.specsLocal) {
+      this.log(id, "status", `The OpenSpec change is in your checkout: openspec/changes/${change.slug}`, "openspec/ is git-ignored in this repository. Archive the spec from Specloop once the code is in.");
+      return;
+    }
     try {
       await archiveChange(change.worktreePath, change.slug);
       const commit = await this.commit(change.worktreePath, `specloop(${change.slug}): openspec archive`);
       this.store.updateState(id, { archiveCommit: commit });
+      this.store.updateChange(id, { specArchive: await archivedName(change.worktreePath, change.slug) });
       this.log(id, "status", "Archived the OpenSpec change", "Spec deltas were applied to openspec/specs.");
     } catch (e) {
       this.log(id, "warning", "OpenSpec archive failed; the change is done but not archived", e instanceof Error ? e.message : String(e));
@@ -416,8 +728,8 @@ export class Engine {
   }
 
   private async nextIteration(id: string, fromReview = false) {
-    const { change } = this.ctx(id);
-    if (change.iteration >= change.pipeline.loop.maxIterations) {
+    const { change, state } = this.ctx(id);
+    if (change.iteration - state.iterationBase >= change.pipeline.loop.maxIterations) {
       throw new Halt("needs_attention", `Reached ${change.pipeline.loop.maxIterations} iterations without passing${fromReview ? " review" : " tests"}`);
     }
     this.store.updateChange(id, { iteration: change.iteration + 1, phase: "implement" });
@@ -578,7 +890,9 @@ export class Engine {
     const guide = await openspecGuide(phase, change.worktreePath, change.slug);
     const resumeSessionId = this.specSession(id, phase, cfg);
     if (resumeSessionId) this.log(id, "status", "Continuing the previous spec session", "Keeps what the agent already read, instead of exploring the code again.", run.id);
-    const prompt = buildPrompt(phase, { project, change, state, decisions, baseCommit: change.baseCommit, guide });
+    const parent = await this.parentContext(change, project);
+    const related = phase === "explore" || phase === "propose" ? await relatedCapabilities(project, change.title, change.request) : undefined;
+    const prompt = buildPrompt(phase, { project, change, state, decisions, baseCommit: change.baseCommit, guide, parent, related });
     const exec = async () => {
       let lastErr: unknown;
       // One retry for transient/parse failures; a second failure is real.

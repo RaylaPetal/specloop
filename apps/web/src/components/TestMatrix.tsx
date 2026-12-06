@@ -33,11 +33,11 @@ export function TestMatrix({ runs, lockedFiles }: { runs: TestRun[]; lockedFiles
 
   return (
     <div className="space-y-5">
-      <div className="overflow-x-auto rounded-lg border border-rule bg-white">
+      <div className="overflow-x-auto rounded-lg border border-rule bg-card">
         <table className="border-collapse text-sm">
           <thead>
             <tr className="border-b border-rule">
-              <th className="sticky left-0 bg-white px-3 py-2 text-left font-medium text-ink-soft">Test</th>
+              <th className="sticky left-0 bg-card px-3 py-2 text-left font-medium text-ink-soft">Test</th>
               {byIter.map(([it, rs]) => (
                 <th key={it} colSpan={rs.length} className="border-l border-rule px-2 py-2 text-center font-medium text-ink-soft">
                   Round {it}
@@ -45,7 +45,7 @@ export function TestMatrix({ runs, lockedFiles }: { runs: TestRun[]; lockedFiles
               ))}
             </tr>
             <tr className="border-b border-rule text-xs text-ink-faint">
-              <th className="sticky left-0 bg-white" />
+              <th className="sticky left-0 bg-card" />
               {byIter.map(([it, rs]) =>
                 rs.map((r, j) => (
                   <th key={r.id} className={cn("px-1 pb-1 font-normal", j === 0 && "border-l border-rule")}>
@@ -60,7 +60,7 @@ export function TestMatrix({ runs, lockedFiles }: { runs: TestRun[]; lockedFiles
           <tbody>
             {names.map((name) => (
               <tr key={name} className="border-b border-rule/60 last:border-0">
-                <td className="sticky left-0 max-w-[26rem] bg-white px-3 py-1.5">
+                <td className="sticky left-0 max-w-[26rem] bg-card px-3 py-1.5">
                   <span className="block truncate font-mono text-[12.5px]" title={name}>{name}</span>
                   {flaky(name) && <span className="text-xs font-medium text-wait">Flaky: passed and failed in the same round</span>}
                 </td>
@@ -95,7 +95,7 @@ export function TestMatrix({ runs, lockedFiles }: { runs: TestRun[]; lockedFiles
         {current.test?.message && (
           <pre className="mb-3 whitespace-pre-wrap rounded-md border border-fail/30 bg-fail-soft px-3 py-2 font-mono text-[12.5px] text-fail">{current.test.message}</pre>
         )}
-        <pre className="max-h-96 overflow-auto whitespace-pre-wrap rounded-md bg-ink px-3 py-2 font-mono text-[12px] leading-relaxed text-[#dfe7f0]">
+        <pre className="max-h-96 overflow-auto whitespace-pre-wrap rounded-md bg-console px-3 py-2 font-mono text-[12px] leading-relaxed text-console-ink">
           {current.run.outputTail || "(no output)"}
         </pre>
         {lockedFiles && lockedFiles.length > 0 && (

@@ -12,7 +12,7 @@ export function Button({ variant = "outline", className, ...p }: ButtonHTMLAttri
       {...p}
       className={cn(
         "inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-md px-3 py-1.5 text-sm font-medium transition-colors disabled:opacity-45 disabled:pointer-events-none",
-        variant === "primary" && "bg-draft text-white hover:bg-[#1b418b]",
+        variant === "primary" && "bg-draft text-white hover:bg-draft-hover",
         variant === "outline" && "border border-rule-strong bg-sheet text-ink hover:border-ink-soft",
         variant === "quiet" && "text-ink-soft hover:text-ink hover:bg-rule/50",
         variant === "danger" && "border border-fail/40 text-fail bg-sheet hover:bg-fail-soft",
@@ -22,7 +22,7 @@ export function Button({ variant = "outline", className, ...p }: ButtonHTMLAttri
   );
 }
 
-const field = "w-full rounded-md border border-rule-strong bg-white px-2.5 py-1.5 text-sm text-ink placeholder:text-ink-faint focus:border-draft focus:outline-none";
+const field = "w-full rounded-md border border-rule-strong bg-card px-2.5 py-1.5 text-sm text-ink placeholder:text-ink-faint focus:border-draft focus:outline-none disabled:cursor-not-allowed disabled:bg-paper disabled:text-ink-soft";
 export const Input = ({ className, ...p }: InputHTMLAttributes<HTMLInputElement>) => <input {...p} className={cn(field, className)} />;
 export const Textarea = ({ className, ...p }: TextareaHTMLAttributes<HTMLTextAreaElement>) => <textarea {...p} className={cn(field, "leading-relaxed", className)} />;
 export const Select = ({ className, ...p }: SelectHTMLAttributes<HTMLSelectElement>) => <select {...p} className={cn(field, "pr-7", className)} />;
@@ -50,7 +50,7 @@ export function Dialog({ open, onClose, title, children, wide }: { open: boolean
       ref={ref}
       onClose={onClose}
       onClick={(e) => e.target === ref.current && onClose()}
-      className={cn("m-auto rounded-xl border border-rule bg-sheet p-0 text-ink shadow-[0_20px_60px_-20px_rgb(24_38_58/0.45)] backdrop:bg-ink/30", wide ? "w-[min(760px,94vw)]" : "w-[min(520px,94vw)]")}
+      className={cn("m-auto rounded-xl border border-rule bg-sheet p-0 text-ink shadow-[0_20px_60px_-20px_rgb(0_0_0/0.45)] backdrop:bg-black/40", wide ? "w-[min(760px,94vw)]" : "w-[min(520px,94vw)]")}
     >
       {open && (
         <div className="p-6">

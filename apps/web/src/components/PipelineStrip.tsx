@@ -7,7 +7,7 @@ import { cn } from "./ui";
 type State = "done" | "active" | "stuck" | "failed" | "todo";
 
 /** At a checkpoint the phase waiting on the human is the one just finished, not the next one. */
-const GATE_PHASE: Record<Gate, Phase> = { exploration: "explore", proposal: "propose", tasks: "tasks" };
+const GATE_PHASE: Record<Gate, Phase> = { exploration: "explore", proposal: "propose", tasks: "tasks", sync: "verify" };
 
 function stationState(change: Change, phases: Phase[], i: number): State {
   const gate = gateOf(change);

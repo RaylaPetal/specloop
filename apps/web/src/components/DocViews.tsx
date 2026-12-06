@@ -1,12 +1,15 @@
-import { useMemo, useState } from "react";
+import { useLayoutEffect, useMemo, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { marked } from "marked";
 import { html as diffHtml } from "diff2html";
 import "diff2html/bundles/css/diff2html.min.css";
-import { PHASE_LABEL, type Decision, type Phase, type PhaseRun } from "@specloop/shared";
-import { ExternalLink } from "lucide-react";
+import { PHASE_LABEL, type Change, type Decision, type Phase, type PhaseRun, type ReviewComment } from "@specloop/shared";
+import { ExternalLink, MessageSquare } from "lucide-react";
 import { api } from "../api";
 import { useOpenInEditor } from "./OpenButton";
+import { anchorOf, CommentThread, ReviewBar, useComments } from "./Review";
+import { useHotkeys } from "./Keys";
 import { Button, cn, Empty, Textarea } from "./ui";
 
 /** Tab label for an OpenSpec change file: proposal.md → Proposal, specs/user-auth/spec.md → Spec: user-auth. */
@@ -79,7 +82,39 @@ function useReviewed(changeId: string) {
   return { reviewed: set, toggle };
 }
 
-export function DiffView({ changeId, runs }: { changeId: string; runs: PhaseRun[] }) {
+/** New-side line number → text, per file, read from the rendered diff; and the row of each line. */
+interface DiffIndex {
+  lines: Map<string, Map<number, string>>;
+  rows: Map<string, HTMLTableRowElement>;
+}
+const rowKey = (file: string, line: number) => `${file}\u0000${line}`;
+
+/**
+ * Reads diff2html's unified output: tags each added or context row with its file and new line number (removed rows
+ * have none, so they can't be commented on).
+ */
+function indexDiff(root: HTMLElement, files: string[]): DiffIndex {
+  const lines = new Map<string, Map<number, string>>();
+  const rows = new Map<string, HTMLTableRowElement>();
+  root.querySelectorAll<HTMLElement>(".d2h-file-wrapper").forEach((wrapper, i) => {
+    const file = files[i] ?? wrapper.querySelector(".d2h-file-name")?.textContent?.trim() ?? "";
+    const map = new Map<number, string>();
+    lines.set(file, map);
+    wrapper.querySelectorAll<HTMLTableRowElement>("tbody.d2h-diff-tbody > tr").forEach((tr) => {
+      const n = Number(tr.querySelector(".line-num2")?.textContent?.trim() || NaN);
+      if (!Number.isInteger(n) || tr.querySelector(".d2h-del")) return;
+      const text = tr.querySelector(".d2h-code-line-ctn")?.textContent ?? "";
+      map.set(n, text);
+      rows.set(rowKey(file, n), tr);
+      tr.classList.add("sl-commentable");
+      tr.dataset.file = file;
+      tr.dataset.line = String(n);
+    });
+  });
+  return { lines, rows };
+}
+
+export function DiffView({ changeId, runs, change }: { changeId: string; runs: PhaseRun[]; change?: Change }) {
   const impl = runs.filter((r) => r.phase === "implement" && r.commit);
   const [run, setRun] = useState<string>("");
   const [split, setSplit] = useState(false);
@@ -96,15 +131,104 @@ export function DiffView({ changeId, runs }: { changeId: string; runs: PhaseRun[
   );
   const done = files.filter((f) => reviewed.has(f.path)).length;
 
+  // ---- line comments: only on the whole change in the unified view, where line numbers are the current code's.
+  const comments = useComments(changeId);
+  const canComment = !!change && !run && !split && change.delivery !== "shipped";
+  const diffRef = useRef<HTMLDivElement>(null);
+  const [index, setIndex] = useState<DiffIndex | null>(null);
+  const [draft, setDraft] = useState<{ file: string; line: number; lineText: string } | null>(null);
+  const shownFiles = useMemo(() => (current ? [current.path] : files.map((f) => f.path)), [current, files]);
+  useLayoutEffect(() => {
+    setDraft(null);
+    setIndex(diffRef.current && canComment ? indexDiff(diffRef.current, shownFiles) : null);
+  }, [html, canComment, shownFiles]);
+
+  // Pending comments placed on their line (or the nearest one that reads the same), and those whose line is gone.
+  const { threads, lost } = useMemo(() => {
+    const threads = new Map<string, { file: string; line: number; items: (ReviewComment & { outdated: boolean })[] }>();
+    const lost: ReviewComment[] = [];
+    for (const c of comments.pending) {
+      const at = anchorOf(c, index?.lines.get(c.file));
+      if (!at) {
+        // Comments on files not shown right now aren't lost, just elsewhere.
+        if (!index || index.lines.has(c.file) || !files.some((f) => f.path === c.file)) lost.push(c);
+        continue;
+      }
+      const k = rowKey(c.file, at.line);
+      if (!threads.has(k)) threads.set(k, { file: c.file, line: at.line, items: [] });
+      threads.get(k)!.items.push({ ...c, outdated: at.outdated });
+    }
+    if (draft) {
+      const k = rowKey(draft.file, draft.line);
+      if (!threads.has(k)) threads.set(k, { file: draft.file, line: draft.line, items: [] });
+    }
+    return { threads, lost };
+  }, [comments.pending, index, draft, files]);
+  const perFile = useMemo(() => {
+    const m = new Map<string, number>();
+    for (const c of comments.pending) m.set(c.file, (m.get(c.file) ?? 0) + 1);
+    return m;
+  }, [comments.pending]);
+
+  // One table row under each commented line, for its thread to render into.
+  const slots = useRef(new Map<string, HTMLElement>());
+  // Bumped when slots are added or removed, so the portals below render into the new set.
+  const [, setSlotVersion] = useState(0);
+  useLayoutEffect(() => {
+    let changed = false;
+    for (const [k, el] of slots.current) {
+      if (!threads.has(k) || !el.isConnected) {
+        el.closest("tr")?.remove();
+        slots.current.delete(k);
+        changed = true;
+      }
+    }
+    for (const k of threads.keys()) {
+      const row = index?.rows.get(k);
+      if (!row || slots.current.has(k)) continue;
+      const tr = document.createElement("tr");
+      tr.className = "sl-thread";
+      const td = document.createElement("td");
+      td.colSpan = 2;
+      tr.append(td);
+      row.after(tr);
+      slots.current.set(k, td);
+      changed = true;
+    }
+    if (changed) setSlotVersion((v) => v + 1);
+  }, [threads, index]);
+
+  // J / K: next and previous file; R: mark the current file reviewed (or not).
+  useHotkeys({
+    j: () => {
+      const i = current ? files.indexOf(current) : -1;
+      if (files[i + 1]) setSelected(files[i + 1].path);
+    },
+    k: () => {
+      const i = current ? files.indexOf(current) : files.length;
+      if (i > 0) setSelected(files[i - 1].path);
+    },
+    r: () => current && toggle(current.path),
+  });
+
+  const onDiffClick = (e: React.MouseEvent) => {
+    if (!canComment) return;
+    const cell = (e.target as HTMLElement).closest("td.d2h-code-linenumber");
+    const tr = cell?.closest<HTMLTableRowElement>("tr.sl-commentable");
+    if (!tr) return;
+    const line = Number(tr.dataset.line);
+    setDraft({ file: tr.dataset.file!, line, lineText: index?.lines.get(tr.dataset.file!)?.get(line) ?? "" });
+  };
+
   if (isLoading) return null;
   if (!data) return <Empty title="No code changes yet">Spec documents are excluded here; see the Spec tab.</Empty>;
   return (
     <div className="grid gap-5 lg:grid-cols-[18rem_minmax(0,1fr)]">
       <aside className="min-w-0 lg:sticky lg:top-14 lg:max-h-[calc(100vh-8rem)] lg:self-start lg:overflow-y-auto">
         <div className="mb-2 flex rounded-md border border-rule-strong bg-sheet p-0.5 text-sm">
-          <button onClick={() => setRun("")} className={cn("flex-1 rounded px-2 py-1", !run ? "bg-ink text-white" : "text-ink-soft")}>Whole change</button>
+          <button onClick={() => setRun("")} className={cn("flex-1 rounded px-2 py-1", !run ? "bg-ink text-sheet" : "text-ink-soft")}>Whole change</button>
           {impl.map((r) => (
-            <button key={r.id} onClick={() => setRun(r.id)} className={cn("rounded px-2 py-1", run === r.id ? "bg-ink text-white" : "text-ink-soft")} title={`What implement round ${r.iteration} changed`}>
+            <button key={r.id} onClick={() => setRun(r.id)} className={cn("rounded px-2 py-1", run === r.id ? "bg-ink text-sheet" : "text-ink-soft")} title={`What implement round ${r.iteration} changed`}>
               R{r.iteration}
             </button>
           ))}
@@ -130,6 +254,12 @@ export function DiffView({ changeId, runs }: { changeId: string; runs: PhaseRun[
                   <span className={cn("block truncate", reviewed.has(f.path) ? "text-ink-faint line-through decoration-rule-strong" : "text-ink")}>{name}</span>
                   {dir && <span className="block truncate text-[11px] text-ink-faint">{dir}</span>}
                 </button>
+                {perFile.get(f.path) ? (
+                  <span className="flex shrink-0 items-center gap-0.5 text-[11px] text-draft" title={`${perFile.get(f.path)} pending comment(s)`}>
+                    <MessageSquare size={11} aria-hidden />
+                    {perFile.get(f.path)}
+                  </span>
+                ) : null}
                 <span className="shrink-0 font-mono text-[11px] tabular-nums">
                   <span className="text-pass">+{f.added}</span> <span className="text-fail">−{f.removed}</span>
                 </span>
@@ -158,7 +288,28 @@ export function DiffView({ changeId, runs }: { changeId: string; runs: PhaseRun[
             <input type="checkbox" checked={split} onChange={(e) => setSplit(e.target.checked)} className="accent-draft" /> Side by side
           </label>
         </div>
-        <div dangerouslySetInnerHTML={{ __html: html }} />
+        {change && change.delivery !== "shipped" && (
+          <p className="mb-2 text-xs text-ink-faint">
+            {canComment ? "Click a line number to comment on that line." : run ? "Switch to Whole change to comment on lines." : split ? "Turn off Side by side to comment on lines." : ""}
+          </p>
+        )}
+        <div ref={diffRef} onClick={onDiffClick} className={cn(canComment && "sl-commenting")} dangerouslySetInnerHTML={{ __html: html }} />
+        {canComment &&
+          [...threads].map(([k, t]) => {
+            const slot = slots.current.get(k);
+            if (!slot) return null;
+            const isDraft = draft && rowKey(draft.file, draft.line) === k;
+            return createPortal(
+              <CommentThread comments={comments} items={t.items} draft={isDraft ? draft! : undefined} onCloseDraft={() => setDraft(null)} />,
+              slot,
+              k,
+            );
+          })}
+        {change && (
+          <div className="mt-4">
+            <ReviewBar change={change} comments={comments} lost={lost} onJump={(f) => (setRun(""), setSplit(false), setSelected(f))} />
+          </div>
+        )}
         {current && (
           <div className="mt-3 flex justify-end">
             {(() => {
@@ -200,7 +351,7 @@ export function Decisions({ decisions, changeId }: { decisions: Decision[]; chan
       {sorted.map((d) => {
         const low = d.confidence < 0.6;
         return (
-          <li key={d.id} className={cn("rounded-lg border bg-white px-4 py-3", d.override ? "border-draft/40" : low ? "border-wait/50" : "border-rule")}>
+          <li key={d.id} className={cn("rounded-lg border bg-card px-4 py-3", d.override ? "border-draft/40" : low ? "border-wait/50" : "border-rule")}>
             <div className="flex items-start gap-3">
               <Confidence value={d.confidence} />
               <div className="min-w-0 flex-1">

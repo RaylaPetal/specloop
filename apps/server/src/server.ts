@@ -4,6 +4,7 @@ import { Hono } from "hono";
 import { existsSync, readFileSync } from "node:fs";
 import { join, relative } from "node:path";
 import { api, removeOrphanChanges } from "./api.js";
+import { DeliveryWatcher } from "./delivery.js";
 import { openDb } from "./db.js";
 import { Engine } from "./engine.js";
 import { WEB_DIST } from "./paths.js";
@@ -24,8 +25,9 @@ export interface RunningServer {
 export function startServer(o: { port: number; hostname?: string; webDist?: string }): Promise<RunningServer> {
   const store = new Store(openDb());
   const engine = new Engine(store);
+  const delivery = new DeliveryWatcher(store, engine);
   const app = new Hono();
-  app.route("/", api(store, engine));
+  app.route("/", api(store, engine, delivery));
 
   const web = o.webDist ?? WEB_DIST;
   if (existsSync(web)) {
@@ -44,13 +46,17 @@ export function startServer(o: { port: number; hostname?: string; webDist?: stri
       void removeOrphanChanges(store, engine).then((n) => {
         if (n) console.log(`Removed ${n} change(s) whose project was deleted`);
         engine.recover();
+        delivery.start();
       });
       resolve({
         url: `http://${hostname}:${info.port}`,
         port: info.port,
         engine,
         store,
-        close: () => new Promise((r) => server.close(() => r())),
+        close: () => {
+          delivery.stop();
+          return new Promise((r) => server.close(() => r()));
+        },
       });
     });
     server.once("error", onError);

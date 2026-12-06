@@ -3,7 +3,7 @@ import { streamSSE } from "hono/streaming";
 import { z } from "zod";
 import { spawn } from "node:child_process";
 import { existsSync } from "node:fs";
-import { readdir, readFile, rm } from "node:fs/promises";
+import { lstat, readdir, readFile, rm } from "node:fs/promises";
 import { basename, isAbsolute, join, normalize, resolve } from "node:path";
 import {
   AGENT_KINDS,
@@ -18,12 +18,17 @@ import { adapters } from "./agents/index.js";
 import { DEMO_PIPELINE, seedDemo } from "./demo.js";
 import { newChangeRow, type Engine } from "./engine.js";
 import { modelCatalog } from "./models.js";
-import { DATA_DIR, WORKTREES_DIR } from "./paths.js";
+import { DATA_DIR, DOCS_DIR, WORKTREES_DIR } from "./paths.js";
 import { isSetupRunning, startSetup } from "./setup.js";
 import { installTool, toolStatus } from "./tools.js";
 import { PrError, pushAndOpenPr } from "./pr.js";
 import { applyToBase } from "./merge.js";
+import type { DeliveryWatcher } from "./delivery.js";
+import { behindBase, unpushed } from "./sync.js";
 import { changeDocsDir, SPEC_DIFF_EXCLUDES } from "./openspec.js";
+import { listCapabilities, readCapability } from "./specs.js";
+import { estimateCost } from "./estimate.js";
+import { envName, LIMIT_KEYS, LIMIT_MAX, LIMIT_MIN, readLimits } from "./limits.js";
 import { git } from "./shell.js";
 import type { Store } from "./store.js";
 import type { Change } from "@specloop/shared";
@@ -47,9 +52,13 @@ const ChangeInput = z.object({
   pipeline: PipelineConfigSchema.optional(),
   /** Explore and pause for the human before writing the proposal. */
   explore: z.boolean().default(false),
+  /** Follow up on this finished change. */
+  parentId: z.string().optional(),
+  /** Indices into the parent's leftover review issues, added to the request. */
+  issues: z.array(z.number().int().nonnegative()).default([]),
 });
 
-export function api(store: Store, engine: Engine) {
+export function api(store: Store, engine: Engine, delivery?: DeliveryWatcher) {
   const app = new Hono().basePath("/api");
 
   app.onError((err, c) => {
@@ -72,6 +81,20 @@ export function api(store: Store, engine: Engine) {
     if (body.pipeline) store.setSetting("pipeline", body.pipeline);
     if (body.editor !== undefined) store.setSetting("editor", body.editor);
     return c.json({ pipeline: store.defaultPipeline(), editor: store.getSetting("editor", "code") });
+  });
+
+  app.get("/settings/limits", (c) => c.json(readLimits(store)));
+  app.put("/settings/limits", async (c) => {
+    const n = z.number().int().min(LIMIT_MIN).max(LIMIT_MAX);
+    const body = z.object({ changes: n.optional(), claude: n.optional(), codex: n.optional() }).parse(await c.req.json());
+    const now = readLimits(store);
+    for (const k of LIMIT_KEYS) {
+      if (body[k] === undefined) continue;
+      if (now[k].source === "env") return c.json({ error: `${envName(k)} is set, so this limit can't be changed here` }, 409);
+    }
+    for (const k of LIMIT_KEYS) if (body[k] !== undefined) store.setSetting(`limits.${k}`, body[k]);
+    engine.applyLimits();
+    return c.json(readLimits(store));
   });
 
   // ---- projects
@@ -133,21 +156,38 @@ export function api(store: Store, engine: Engine) {
   });
 
   // ---- changes
-  app.get("/changes", (c) => c.json(store.listChanges(c.req.query("projectId") || undefined)));
+  app.get("/changes", (c) =>
+    c.json(store.listChanges(c.req.query("projectId") || undefined).map((ch) => ({ ...ch, lastStep: ch.status === "running" ? engine.lastStep(ch.id) : null }))),
+  );
   app.post("/changes", async (c) => {
     const body = ChangeInput.parse(await c.req.json());
     const project = store.getProject(body.projectId);
     if (!project) return c.json({ error: "project not found" }, 404);
     const pipeline = body.pipeline ?? project.pipeline ?? store.defaultPipeline();
-    const row = newChangeRow(project, body.title, body.request, pipeline, body.explore);
+    let request = body.request;
+    if (body.parentId) {
+      const parent = store.getChange(body.parentId);
+      if (!parent || parent.projectId !== project.id) return c.json({ error: "The change to follow up on isn't in this project" }, 400);
+      if (parent.status !== "done") return c.json({ error: "Follow up on a change once it is done" }, 409);
+      const leftovers = store.leftoverIssues(parent.id);
+      const picked = [...new Set(body.issues)].map((i) => leftovers[i]).filter(Boolean);
+      if (picked.length)
+        request += `\n\nAlso address these issues the review of "${parent.title}" left open:\n${picked.map((i) => `- ${i.file ? `\`${i.file}\`: ` : ""}${i.description}`).join("\n")}`;
+    }
+    const row = {
+      ...newChangeRow(project, body.title, request, pipeline, body.explore),
+      parentId: body.parentId ?? "",
+      estimate: estimateCost(store, project.id, pipeline, body.explore),
+    };
     store.insertChange(row);
     engine.enqueue(row.id);
     return c.json(store.getChange(row.id));
   });
-  app.get("/changes/:id", (c) => {
+  app.get("/changes/:id", async (c) => {
     const change = store.getChange(c.req.param("id"));
     if (!change) return c.json({ error: "not found" }, 404);
     if (!store.getProject(change.projectId)) return c.json({ error: "This change's project was removed" }, 404);
+    delivery?.checkSoon(change.id);
     const detail: ChangeDetail = {
       change,
       project: store.getProject(change.projectId)!,
@@ -155,16 +195,38 @@ export function api(store: Store, engine: Engine) {
       testRuns: store.listTestRuns(change.id),
       decisions: store.listDecisions(change.id),
       lockedFiles: store.getChangeRow(change.id)!.state.testFiles,
+      behind: await behindBase(change, store.getProject(change.projectId)!).catch(() => null),
+      unpushed: await unpushed(change, store.getProject(change.projectId)!.repoPath),
+      parent: change.parentId ? store.link(change.parentId) : null,
+      followUps: store.followUps(change.id),
     };
     return c.json(detail);
   });
   app.get("/changes/:id/events", (c) =>
     c.json(store.listEvents(c.req.param("id"), Number(c.req.query("after") ?? 0))),
   );
+  /** Where the change's own work starts: its base commit, or the base branch commit its last sync merged in. */
+  const diffFrom = (change: Change) => store.getChangeRow(change.id)?.state.syncBase || change.baseCommit;
+  /** Where to read a change's code from: its worktree, or once that is gone, its branch in the main repository. */
+  const codeRef = (change: Change) => {
+    if (!change.baseCommit) return null;
+    if (change.worktreePath && existsSync(change.worktreePath)) return { cwd: change.worktreePath, ref: "HEAD" };
+    const repo = store.getProject(change.projectId)?.repoPath;
+    return repo && change.branch && existsSync(repo) ? { cwd: repo, ref: change.branch } : null;
+  };
+  /** The change's OpenSpec documents: in its worktree, or the copy kept when it shipped. */
+  const docsDirOf = async (change: Change) => {
+    if (change.worktreePath && existsSync(change.worktreePath)) {
+      const dir = await changeDocsDir(change.worktreePath, change.slug);
+      if (dir) return dir;
+    }
+    const kept = join(DOCS_DIR, change.id);
+    return existsSync(kept) ? kept : null;
+  };
   app.get("/changes/:id/docs", async (c) => {
     const change = store.getChange(c.req.param("id"));
-    if (!change?.worktreePath) return c.json({});
-    const dir = await changeDocsDir(change.worktreePath, change.slug);
+    if (!change) return c.json({});
+    const dir = await docsDirOf(change);
     const docs: Record<string, string> = {};
     if (dir) {
       // exploration → proposal → specs → design → tasks, the order they are written in.
@@ -177,23 +239,25 @@ export function api(store: Store, engine: Engine) {
   });
   app.get("/changes/:id/diff", async (c) => {
     const change = store.getChange(c.req.param("id"));
-    if (!change?.worktreePath || !change.baseCommit) return c.text("");
+    const where = change && codeRef(change);
+    if (!change || !where) return c.text("");
     const runId = c.req.query("run");
-    let range = [`${change.baseCommit}`, "HEAD"];
+    let range = [diffFrom(change), where.ref];
     if (runId) {
       const run = store.listRuns(change.id).find((r) => r.id === runId);
       if (run?.commit) range = [`${run.commit}~1`, run.commit];
     }
     const file = c.req.query("file");
     const paths = file ? [file] : [".", ...SPEC_DIFF_EXCLUDES];
-    const diff = await git(change.worktreePath, ["diff", "--no-color", ...range, "--", ...paths]).catch(() => "");
+    const diff = await git(where.cwd, ["diff", "--no-color", ...range, "--", ...paths]).catch(() => "");
     return c.text(diff);
   });
   // Files the change touches (code and tests, not the OpenSpec documents), with line counts.
   app.get("/changes/:id/files", async (c) => {
     const change = store.getChange(c.req.param("id"));
-    if (!change?.worktreePath || !change.baseCommit || !existsSync(change.worktreePath)) return c.json([]);
-    const out = await git(change.worktreePath, ["diff", "--numstat", change.baseCommit, "HEAD", "--", ".", ...SPEC_DIFF_EXCLUDES]).catch(() => "");
+    const where = change && codeRef(change);
+    if (!change || !where) return c.json([]);
+    const out = await git(where.cwd, ["diff", "--numstat", diffFrom(change), where.ref, "--", ".", ...SPEC_DIFF_EXCLUDES]).catch(() => "");
     const lockedSet = new Set(store.getChangeRow(change.id)?.state.testFiles ?? []);
     return c.json(
       out.split("\n").filter(Boolean).map((l) => {
@@ -204,11 +268,16 @@ export function api(store: Store, engine: Engine) {
     );
   });
 
-  const action = (name: string, fn: (id: string, body: Record<string, unknown>) => void) =>
+  const action = (name: string, fn: (id: string, body: Record<string, unknown>) => void | Promise<void>) =>
     app.post(`/changes/:id/${name}`, async (c) => {
       const id = c.req.param("id");
       if (!store.getChange(id)) return c.json({ error: "not found" }, 404);
-      fn(id, await c.req.json().catch(() => ({})));
+      try {
+        await fn(id, await c.req.json().catch(() => ({})));
+      } catch (e) {
+        if (e instanceof z.ZodError) throw e;
+        return c.json({ error: (e as Error).message }, 409);
+      }
       return c.json(store.getChange(id));
     });
   action("pause", (id) => engine.pause(id));
@@ -230,6 +299,61 @@ export function api(store: Store, engine: Engine) {
     }
     return c.json({ ok: true });
   });
+  /** Cost range for a new change; `pipeline` (JSON) defaults to the project's, then the global one. */
+  app.get("/projects/:id/estimate", (c) => {
+    const project = store.getProject(c.req.param("id"));
+    if (!project) return c.json({ error: "not found" }, 404);
+    const raw = c.req.query("pipeline");
+    const pipeline = raw ? PipelineConfigSchema.parse(JSON.parse(raw)) : (project.pipeline ?? store.defaultPipeline());
+    return c.json({ estimate: estimateCost(store, project.id, pipeline, c.req.query("explore") === "1") });
+  });
+
+  // ---- a project's OpenSpec capabilities
+  app.get("/projects/:id/specs", async (c) => {
+    const project = store.getProject(c.req.param("id"));
+    if (!project) return c.json({ error: "not found" }, 404);
+    return c.json(await listCapabilities(project));
+  });
+  app.get("/projects/:id/specs/*", async (c) => {
+    const project = store.getProject(c.req.param("id"));
+    if (!project) return c.json({ error: "not found" }, 404);
+    const path = decodeURIComponent(c.req.path.replace(/^.*?\/specs\//, ""));
+    const text = await readCapability(project, path);
+    return text === null ? c.json({ error: "No such capability" }, 404) : c.json({ path, text });
+  });
+  app.get("/changes/:id/leftover-issues", (c) => c.json(store.leftoverIssues(c.req.param("id"))));
+
+  // ---- diff review
+  app.get("/changes/:id/comments", (c) => c.json(store.listComments(c.req.param("id"))));
+  app.post("/changes/:id/comments", async (c) => {
+    const id = c.req.param("id");
+    if (!store.getChange(id)) return c.json({ error: "not found" }, 404);
+    const b = z
+      .object({ file: z.string().min(1), line: z.number().int().positive(), lineText: z.string().default(""), body: z.string().trim().min(1, "Write a comment") })
+      .parse(await c.req.json());
+    return c.json(store.addComment({ changeId: id, ...b }));
+  });
+  app.patch("/changes/:id/comments/:cid", async (c) => {
+    const { body } = z.object({ body: z.string().trim().min(1, "Write a comment") }).parse(await c.req.json());
+    const out = store.updateComment(c.req.param("id"), c.req.param("cid"), body);
+    return out ? c.json(out) : c.json({ error: "Only pending comments can be edited" }, 409);
+  });
+  app.delete("/changes/:id/comments/:cid", (c) =>
+    store.deleteComment(c.req.param("id"), c.req.param("cid")) ? c.json({ ok: true }) : c.json({ error: "Only pending comments can be deleted" }, 409),
+  );
+  action("review", (id, body) => engine.sendReview(id, typeof body.note === "string" ? body.note : ""));
+
+  app.post("/changes/:id/sync", async (c) => {
+    const id = c.req.param("id");
+    if (!store.getChange(id)) return c.json({ error: "not found" }, 404);
+    const { mode } = z.object({ mode: z.enum(["merge", "manual", "agent"]) }).parse(await c.req.json().catch(() => ({})));
+    try {
+      await engine.syncWithBase(id, mode);
+      return c.json({ change: store.getChange(id) });
+    } catch (e) {
+      return c.json({ error: (e as Error).message }, 409);
+    }
+  });
   action("retry", (id, body) => {
     const phase = z.enum(PIPELINE).parse(body.phase ?? store.getChange(id)!.phase);
     engine.retryFrom(id, phase, typeof body.instruction === "string" ? body.instruction : "");
@@ -244,6 +368,63 @@ export function api(store: Store, engine: Engine) {
     } catch (e) {
       if (e instanceof PrError) return c.json({ error: e.message }, e.status);
       throw e;
+    }
+  });
+  app.post("/changes/:id/ship", async (c) => {
+    const id = c.req.param("id");
+    if (!store.getChange(id)) return c.json({ error: "not found" }, 404);
+    try {
+      await engine.ship(id, "manual");
+      return c.json({ change: store.getChange(id) });
+    } catch (e) {
+      return c.json({ error: (e as Error).message }, 409);
+    }
+  });
+  app.post("/changes/:id/unship", (c) => {
+    const id = c.req.param("id");
+    if (!store.getChange(id)) return c.json({ error: "not found" }, 404);
+    engine.unship(id);
+    return c.json({ change: store.getChange(id) });
+  });
+
+  // ---- worktrees on disk
+  const worktreeUsage = async () => {
+    const rows = await Promise.all(
+      store
+        .listChanges()
+        .filter((ch) => ch.worktreePath && existsSync(ch.worktreePath))
+        .map(async (ch) => ({ changeId: ch.id, title: ch.title, status: ch.status, delivery: ch.delivery, path: ch.worktreePath, bytes: await dirSize(ch.worktreePath) })),
+    );
+    return { totalBytes: rows.reduce((n, r) => n + r.bytes, 0), worktrees: rows.sort((a, b) => b.bytes - a.bytes) };
+  };
+  app.get("/worktrees/usage", async (c) => c.json(await worktreeUsage()));
+  /** Removes the worktrees of shipped and cancelled changes; ones with uncommitted edits are kept and reported. */
+  app.post("/worktrees/cleanup", async (c) => {
+    const removed: string[] = [];
+    const kept: { changeId: string; title: string; files: string[] }[] = [];
+    let freedBytes = 0;
+    for (const ch of store.listChanges()) {
+      if (!(ch.delivery === "shipped" || ch.status === "cancelled") || !ch.worktreePath || !existsSync(ch.worktreePath)) continue;
+      const bytes = await dirSize(ch.worktreePath);
+      const r = await engine.removeWorktree(ch.id).catch(() => ({ removed: false, kept: [] as string[] }));
+      if (r.removed) {
+        removed.push(ch.id);
+        freedBytes += bytes;
+      } else if (r.kept.length) kept.push({ changeId: ch.id, title: ch.title, files: r.kept });
+    }
+    return c.json({ removed, kept, freedBytes, usage: await worktreeUsage() });
+  });
+
+  app.post("/changes/:id/archive-spec", async (c) => {
+    const id = c.req.param("id");
+    if (!store.getChange(id)) return c.json({ error: "not found" }, 404);
+    try {
+      const archive = await engine.archiveSpec(id);
+      return c.json({ archive, change: store.getChange(id) });
+    } catch (e) {
+      const msg = e instanceof Error ? e.message : String(e);
+      store.addEvent(id, null, "error", "Archiving the OpenSpec change failed", msg);
+      return c.json({ error: msg }, 409);
     }
   });
   app.post("/changes/:id/pr", async (c) => {
@@ -274,7 +455,11 @@ export function api(store: Store, engine: Engine) {
   app.post("/open", async (c) => {
     const body = z.object({ changeId: z.string().optional(), projectId: z.string().optional(), file: z.string().optional() }).parse(await c.req.json());
     let root = "";
-    if (body.changeId) root = store.getChange(body.changeId)?.worktreePath ?? "";
+    if (body.changeId) {
+      // A shipped change's worktree is gone: open the project's own checkout instead.
+      const ch = store.getChange(body.changeId);
+      root = ch?.worktreePath && existsSync(ch.worktreePath) ? ch.worktreePath : (ch && store.getProject(ch.projectId)?.repoPath) || "";
+    }
     else if (body.projectId) root = store.getProject(body.projectId)?.repoPath ?? "";
     if (!root) return c.json({ error: "nothing to open" }, 404);
     let target = root;
@@ -367,6 +552,17 @@ async function defaultBranch(repo: string) {
 async function waitForSetup(store: Store, projectId: string, ms = 5 * 60_000) {
   const start = Date.now();
   while (isSetupRunning(projectId) && Date.now() - start < ms) await new Promise((r) => setTimeout(r, 200));
+}
+
+/** Bytes on disk under a folder (symlinks not followed). */
+async function dirSize(dir: string): Promise<number> {
+  let total = 0;
+  const entries = await readdir(dir, { recursive: true, withFileTypes: true }).catch(() => []);
+  for (const e of entries) {
+    if (!e.isFile()) continue;
+    total += await lstat(join(e.parentPath, e.name)).then((s) => s.size, () => 0);
+  }
+  return total;
 }
 
 /** Stops a change and deletes it with its worktree; optionally its branch too. */

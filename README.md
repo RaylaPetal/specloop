@@ -54,7 +54,12 @@ What the app does differently from `pnpm start`:
   nvm's `node` are found), and falls back to Electron's own Node when there is no `node` at all;
 - it refuses to start without Git, with a link to install it;
 - closing the window while changes run keeps them running in the tray; quitting asks first, and running changes
-  resume from their current step next time.
+  resume from their current step next time;
+- it updates itself from GitHub Releases (`electron-updater`). It checks at launch and every 6 hours, and from
+  **File → Check for updates…**. Windows, the AppImage and the .deb download the update in the background, then
+  offer a restart, or install it on the next quit; while changes run, they only notify. macOS only installs updates
+  into a signed app, so until the build is signed it points to the download page instead. Only published releases
+  count: publish the draft CI makes, and installed apps pick it up.
 
 Unsigned builds work, but macOS and Windows warn on first launch: on macOS right-click the app and choose **Open**
 (or `xattr -cr /Applications/Specloop.app`); on Windows choose **More info → Run anyway**. To sign, add the
@@ -130,6 +135,61 @@ every agent decision with its confidence. If an open PR for the branch already e
 branch as staged, uncommitted edits (a squash merge), for you to review and commit yourself. No branch moves and
 nothing is pushed. The base branch must be checked out; if the change would conflict with it, nothing is touched.
 
+### After a change is done
+
+A finished change shows where its work stands: **Not delivered**, **PR open**, **Applied** or **Shipped** (on its
+page and its board card). Specloop marks it **Shipped** by itself when the work reaches the base branch:
+
+- **PR open:** when `gh` reports the pull request merged. It checks every few minutes, and when you open the change.
+  A pull request closed without merging is shown, not shipped.
+- **Applied:** when you commit the applied edits on the base branch. Specloop checks that the files the change touched
+  match its branch. If you changed them before committing, use **Mark shipped**.
+
+**Mark shipped** covers anything else, such as a cherry-pick or a merge by hand. **Not shipped** undoes it, and
+automatic shipping then stays off for that change until you ship it again.
+
+When a change ships:
+- its OpenSpec change is archived (in your checkout, for repositories that git-ignore `openspec/`);
+- its documents are kept in `data/docs/<id>`;
+- its worktree is removed.
+
+The branch stays, and the change's documents, diff and activity stay readable. A worktree with uncommitted edits is
+kept, and the page lists those edits. **Settings → Worktrees on disk** shows the space used by each change, and
+removes the worktrees of shipped and cancelled changes in one go.
+
+### Sync with base
+
+When the base branch moves on, a change that isn't running shows how many commits it is behind, and whether merging
+them would conflict (and in which files).
+
+- **Sync with main** merges the base into the change's branch, then runs the acceptance tests again (with their
+  consistency runs). The spec steps and the review don't rerun. If the tests fail, the change enters its normal
+  fix loop.
+- **On conflicts**, choose:
+  - **Resolve myself:** the merge waits in the worktree with conflict markers. Resolve the files, then
+    `git add` and `git commit`, and press **Resolved, continue**.
+  - **Let the agent resolve:** the implement agent gets the conflicting files and both sides' commits. It isn't
+    offered when a conflict touches a locked acceptance test.
+- **With an open pull request**, the page then points out that **Push updates** has new commits to send.
+
+It's a merge, not a rebase, so a branch with an open pull request is never rewritten.
+
+### Reviewing the code
+
+In **Code changes**, with **Whole change** selected and **Side by side** off, click a line number to comment on that
+line. Added and unchanged lines take comments; removed lines don't. Comments are saved as you write them, and you can
+edit or delete them until you send them.
+
+**Send review** sends every pending comment to the implement agent as a new round, with each comment's file, line and
+line text. **Add an overall note** adds a message the agent reads before the line comments. The round then runs
+verify and review as usual. It doesn't rerun the spec steps, and the acceptance tests stay locked, even if a comment
+asks to change one. A review round doesn't count against the automatic fix-round limit.
+
+Send review works on a change that is done, waiting for you, or needs attention, and that hasn't shipped. A comment
+whose line has changed is marked **Outdated**. It sits on the nearest line that still reads the same, or is listed
+under the review bar if that line is gone. Outdated comments are still sent. **Sent reviews** lists past comments by
+round.
+
 ### Keeping costs down
 
 Most of a change's cost is the acceptance tests and implementation: every agent step resends the whole conversation,
@@ -149,6 +209,48 @@ The tab title counts changes waiting on you. Turn on notifications in the sideba
 a change needs you (exploration, proposal, spec approval, a problem) or finishes. A finished change opens with a
 **What was done** summary; the **Code changes** tab lists files with line counts, opens any of them in your editor,
 and lets you tick them off as reviewed. **Rerun from…** takes an optional instruction that every step of the rerun follows.
+
+### Finding your way
+
+The **Changes** board has a search box (title, request, slug and branch), a status filter, and a project menu with
+**All projects**. The filters live in the URL, so a filtered board survives a reload and can be bookmarked.
+**Finished** holds done changes that haven't shipped. Shipped and cancelled changes go in a collapsed **Shipped and
+cancelled** section, newest first, 20 at a time. A running card shows what its agent is doing now (the latest tool
+call, command or file edit).
+
+**Ctrl+K** (**Cmd+K** on macOS) opens the command palette: go to a change, a project or a page, or act on the change
+you're looking at (approve, pause, resume, follow up, rerun, switch tabs).
+
+| Key | Does |
+| --- | --- |
+| Ctrl+K | Command palette (Cmd+K on macOS) |
+| N | New change |
+| J | Next file in the diff |
+| K | Previous file in the diff |
+| R | Mark the file reviewed (or not) |
+| ? | Show these shortcuts |
+
+Shortcuts don't fire while you type in a field.
+
+### Follow-ups, specs and estimates
+
+- **Follow up** on a done change starts a new change that builds on it. It keeps the same agents. Every step is told
+  what the first change did, which files it touched, and where its spec is. You can tick issues its review left open
+  to add them to the request. If the first change hasn't shipped, the follow-up starts from its branch and includes
+  its commits. Delivering the follow-up delivers both. The two pages link to each other.
+- **Projects → Specs** lists the project's OpenSpec capabilities. They are read from the base branch, or from your
+  checkout when `openspec/` is git-ignored. Click one to read it. Explore and propose are given the capabilities whose
+  names, requirements or purpose match the request.
+- The new-change form shows an **estimated cost** range. Each step's range comes from what it cost this project's
+  finished changes with the same agent and model, or all projects' when there are fewer than 3. Steps with no history
+  are named and left out. The form warns when the range goes past the cost cap. A finished change's summary shows the
+  estimate next to what it spent.
+
+### Light and dark
+
+Pick **Light**, **Dark** or **System default** from the theme menu at the bottom of the sidebar, or in **Settings →
+Appearance**. System default follows your operating system, including when it switches while Specloop is open. The
+choice is saved on this computer.
 
 ### First run
 
@@ -179,12 +281,17 @@ but commands still run as your user. Only point Specloop at repos you'd let an a
 
 ## Configuration
 
+**Settings → Running at once** sets how many changes run in parallel (**Changes at once**, default 3) and how many
+sessions each agent runs across them (**Claude sessions at once** and **Codex sessions at once**, default 2), from 1 to
+10. A new value applies to what starts next. Work already running is never stopped. The matching environment
+variable, when set, wins: the field shows it and can't be edited.
+
 | Env var | Default | |
 |---|---|---|
 | `PORT` / `HOST` | `4317` / `127.0.0.1` | |
 | `SPECLOOP_DATA` | `./data` | DB and worktrees |
-| `SPECLOOP_MAX_CHANGES` | `3` | changes running in parallel |
-| `SPECLOOP_MAX_CLAUDE` / `_CODEX` | `2` | concurrent sessions per agent |
+| `SPECLOOP_MAX_CHANGES` | Settings (`3`) | changes running in parallel; overrides the setting |
+| `SPECLOOP_MAX_CLAUDE` / `_CODEX` | Settings (`2`) | concurrent sessions per agent; overrides the setting |
 | `SPECLOOP_TEST_TIMEOUT_MS` | `900000` | per test or setup command |
 | `SPECLOOP_GIT_NET_TIMEOUT_MS` | `120000` | per `git push` / `gh` call |
 | `SPECLOOP_SKIP_TOOL_INSTALL` | unset | setup reports missing tools instead of installing them |

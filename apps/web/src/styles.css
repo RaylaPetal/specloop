@@ -20,6 +20,56 @@
   --color-wait: #b7800f;
   --color-wait-soft: #f5ebd3;
   --color-think: #6b5aa6;
+
+  /* Raised surfaces (cards, inputs) */
+  --color-card: #ffffff;
+  /* Text on the soft status backgrounds */
+  --color-pass-ink: #1d5e3a;
+  --color-wait-ink: #7a5508;
+  --color-draft-hover: #1b418b;
+  /* Command output and code blocks: dark in both themes */
+  --color-console: #18263a;
+  --color-console-ink: #dfe7f0;
+  --color-console-faint: #8fa3b8;
+  /* Diff tints */
+  --color-diff-ins: #e7f4ec;
+  --color-diff-del: #fbe9e7;
+  --color-diff-ins-strong: #c7e6d3;
+  --color-diff-del-strong: #f3c9c4;
+}
+
+:root {
+  color-scheme: light;
+}
+
+/* Dark theme: the same tokens, other values. Set by the theme choice (see theme.ts and index.html). */
+:root[data-theme="dark"] {
+  color-scheme: dark;
+  --color-paper: #0e141c;
+  --color-sheet: #141c27;
+  --color-card: #1a2431;
+  --color-rule: #283444;
+  --color-rule-strong: #3a495c;
+  --color-ink: #e2e8f0;
+  --color-ink-soft: #a7b4c3;
+  --color-ink-faint: #76869a;
+  --color-draft: #4d7fdf;
+  --color-draft-soft: #1b2b47;
+  --color-draft-hover: #6a95e8;
+  --color-pass: #3fa56d;
+  --color-pass-soft: #14301f;
+  --color-pass-ink: #8fd6ac;
+  --color-fail: #e0645b;
+  --color-fail-soft: #3b1c1a;
+  --color-wait: #d39b2c;
+  --color-wait-soft: #33280f;
+  --color-wait-ink: #e8c477;
+  --color-think: #9a8ad6;
+  --color-console: #0a0f15;
+  --color-diff-ins: #12301f;
+  --color-diff-del: #3a1a18;
+  --color-diff-ins-strong: #1d4a30;
+  --color-diff-del-strong: #5a2622;
 }
 
 html,
@@ -43,6 +93,11 @@ body {
     linear-gradient(to right, rgb(35 80 168 / 0.045) 1px, transparent 1px),
     linear-gradient(to bottom, rgb(35 80 168 / 0.045) 1px, transparent 1px);
   background-size: 24px 24px;
+}
+:root[data-theme="dark"] .drafting {
+  background-image:
+    linear-gradient(to right, rgb(120 150 220 / 0.05) 1px, transparent 1px),
+    linear-gradient(to bottom, rgb(120 150 220 / 0.05) 1px, transparent 1px);
 }
 
 :focus-visible {
@@ -81,7 +136,7 @@ body {
 .doc li:has(> input[type="checkbox"]) { list-style: none; margin-left: -1.3rem; }
 .doc input[type="checkbox"] { margin-right: 0.5rem; accent-color: var(--color-pass); }
 .doc code { font-family: var(--font-mono); font-size: 0.86em; background: var(--color-draft-soft); padding: 0.1em 0.35em; border-radius: 3px; }
-.doc pre { background: var(--color-ink); color: #e6edf5; padding: 0.9rem 1rem; border-radius: 6px; overflow-x: auto; margin: 0 0 1rem; }
+.doc pre { background: var(--color-console); color: var(--color-console-ink); padding: 0.9rem 1rem; border-radius: 6px; overflow-x: auto; margin: 0 0 1rem; }
 .doc pre code { background: none; padding: 0; color: inherit; }
 .doc a { color: var(--color-draft); text-decoration: underline; }
 
@@ -90,8 +145,16 @@ body {
 .d2h-file-wrapper { border-color: var(--color-rule) !important; border-radius: 6px !important; margin-bottom: 1rem !important; }
 .d2h-file-header { background: var(--color-sheet) !important; border-color: var(--color-rule) !important; font-family: var(--font-sans); }
 .d2h-code-linenumber, .d2h-code-side-linenumber { color: var(--color-ink-faint) !important; border-color: var(--color-rule) !important; }
-.d2h-ins { background-color: #e7f4ec !important; }
-.d2h-del { background-color: #fbe9e7 !important; }
-.d2h-ins .d2h-change { background-color: #c7e6d3 !important; }
-.d2h-del .d2h-change { background-color: #f3c9c4 !important; }
+.d2h-ins { background-color: var(--color-diff-ins) !important; }
+.d2h-del { background-color: var(--color-diff-del) !important; }
+.d2h-ins .d2h-change { background-color: var(--color-diff-ins-strong) !important; }
+.d2h-del .d2h-change { background-color: var(--color-diff-del-strong) !important; }
+.d2h-code-line ins, .d2h-code-side-line ins { background-color: var(--color-diff-ins-strong) !important; color: inherit; }
+.d2h-code-line del, .d2h-code-side-line del { background-color: var(--color-diff-del-strong) !important; color: inherit; }
 .d2h-info { background: var(--color-draft-soft) !important; color: var(--color-ink-soft) !important; }
+.d2h-tag { background: var(--color-card) !important; border-color: var(--color-rule-strong) !important; color: var(--color-ink-soft) !important; }
+/* Line comments: a "+" on the line number of lines that can take one. */
+.sl-commenting .sl-commentable .d2h-code-linenumber { cursor: pointer; }
+.sl-commenting .sl-commentable:hover .d2h-code-linenumber { background: var(--color-draft-soft) !important; color: var(--color-draft) !important; }
+.sl-commenting .sl-commentable:hover .d2h-code-linenumber::before { content: "+"; position: absolute; left: 4px; font-weight: 700; color: var(--color-draft); }
+.sl-thread td { padding: 0; white-space: normal; }

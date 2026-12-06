@@ -1,9 +1,10 @@
-import { app, BrowserWindow, dialog, Menu, nativeImage, Notification, shell, Tray, type MenuItemConstructorOptions } from "electron";
+import { app, BrowserWindow, dialog, Menu, nativeImage, nativeTheme, Notification, shell, Tray, type MenuItemConstructorOptions } from "electron";
 import { createWriteStream, existsSync, mkdirSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { format } from "node:util";
 import { hasGit, loadShellEnv, provideNodeFallback } from "./env.js";
+import { checkForUpdatesNow, startUpdater } from "./updater.js";
 
 const APP_DIR = dirname(fileURLToPath(import.meta.url));
 /** Fixed ports, so the UI's origin (and what it keeps in localStorage) stays the same between launches. */
@@ -79,6 +80,7 @@ async function boot() {
   createTray();
   createWindow();
   app.on("activate", () => showWindow());
+  startUpdater({ icon: ICON, runningChanges, allowQuit: () => (quitting = true) });
 }
 
 function fatal(e: unknown) {
@@ -100,7 +102,8 @@ function createWindow() {
     show: false,
     title: "Specloop",
     icon: existsSync(ICON) ? ICON : undefined,
-    backgroundColor: "#eef2f5",
+    // The page's paper color, so the window doesn't flash the other theme while it loads.
+    backgroundColor: nativeTheme.shouldUseDarkColors ? "#0e141c" : "#edf1f4",
     autoHideMenuBar: true,
     webPreferences: { contextIsolation: true, sandbox: true, nodeIntegration: false },
   });
@@ -212,6 +215,8 @@ function buildMenu() {
         { label: "Open data folder", click: () => void shell.openPath(process.env.SPECLOOP_DATA!) },
         { label: "Open logs", click: () => void shell.openPath(join(app.getPath("userData"), "logs")) },
         { type: "separator" },
+        { label: "Check for updates…", click: () => void checkForUpdatesNow() },
+        { type: "separator" },
         mac ? { role: "close" } : { label: "Quit", accelerator: "CmdOrCtrl+Q", click: () => void quit() },
       ],
     },
@@ -235,6 +240,10 @@ async function smokeTest(url: string) {
     const html = await (await fetch(url)).text();
     checks.ui = html.includes('id="root"');
     checks.db = Array.isArray(await (await fetch(`${url}/api/projects`)).json());
+    // Routes added for delivery, board and run limits answer too.
+    checks.changes = Array.isArray(await (await fetch(`${url}/api/changes`)).json());
+    checks.limits = ((await (await fetch(`${url}/api/settings/limits`)).json()) as { changes?: { value: number } }).changes?.value;
+    checks.worktrees = typeof ((await (await fetch(`${url}/api/worktrees/usage`)).json()) as { totalBytes?: number }).totalBytes === "number";
     checks.agents = await (await fetch(`${url}/api/agents`)).json();
     const models = (await (await fetch(`${url}/api/models`)).json()) as Record<string, { models: unknown[] }>;
     checks.models = Object.fromEntries(Object.entries(models).map(([k, v]) => [k, v.models.length]));

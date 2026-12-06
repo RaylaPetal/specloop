@@ -3,7 +3,7 @@ import { drizzle } from "drizzle-orm/better-sqlite3";
 import { sqliteTable, text, integer, real } from "drizzle-orm/sqlite-core";
 import { mkdirSync } from "node:fs";
 import { join } from "node:path";
-import type { PipelineConfig, ProjectSetup, TestCaseResult } from "@specloop/shared";
+import type { CostEstimate, PipelineConfig, PrState, ProjectSetup, TestCaseResult } from "@specloop/shared";
 import { DATA_DIR } from "./paths.js";
 
 export const projects = sqliteTable("projects", {
@@ -41,6 +41,15 @@ export const changes = sqliteTable("changes", {
   prUrl: text("pr_url").notNull().default(""),
   explore: integer("explore", { mode: "boolean" }).notNull().default(false),
   appliedCommit: text("applied_commit").notNull().default(""),
+  specsLocal: integer("specs_local", { mode: "boolean" }).notNull().default(false),
+  specArchive: text("spec_archive").notNull().default(""),
+  prState: text("pr_state").$type<PrState>().notNull().default(""),
+  appliedBase: text("applied_base").notNull().default(""),
+  shippedAt: integer("shipped_at"),
+  shipNote: text("ship_note").notNull().default(""),
+  syncConflicts: text("sync_conflicts", { mode: "json" }).$type<string[]>().notNull().default([]),
+  parentId: text("parent_id").notNull().default(""),
+  estimate: text("estimate", { mode: "json" }).$type<CostEstimate | null>(),
   pipeline: text("pipeline", { mode: "json" }).$type<PipelineConfig>().notNull(),
   /** Internal engine state: locked test hashes, stall counters, review feedback… */
   state: text("state", { mode: "json" }).$type<EngineState>().notNull(),
@@ -67,6 +76,16 @@ export interface EngineState {
   instruction: string;
   /** Spend already allowed past the cost cap (resuming after the cap raises it by another cap). */
   costCapBase: number;
+  /** After a Sync with base: a passing verify finishes the change without another review. */
+  verifyOnly: boolean;
+  /** Iteration a review round started at; the fix-round limit counts from here. */
+  iterationBase: number;
+  /** The maintainer undid shipping: the delivery watcher leaves this change alone until it's shipped again. */
+  autoShipOff: boolean;
+  /** Review round being worked on (the maintainer's diff comments are the feedback); 0 when none. */
+  reviewRound: number;
+  /** The base branch commit last merged in by a sync; the change's own diff starts there. "" when never synced. */
+  syncBase: string;
 }
 
 export const emptyState = (): EngineState => ({
@@ -84,6 +103,11 @@ export const emptyState = (): EngineState => ({
   proposalApproved: false,
   instruction: "",
   costCapBase: 0,
+  verifyOnly: false,
+  iterationBase: 0,
+  autoShipOff: false,
+  reviewRound: 0,
+  syncBase: "",
 });
 
 export const phaseRuns = sqliteTable("phase_runs", {
@@ -142,6 +166,18 @@ export const decisions = sqliteTable("decisions", {
   createdAt: integer("created_at").notNull(),
 });
 
+export const reviewComments = sqliteTable("review_comments", {
+  id: text("id").primaryKey(),
+  changeId: text("change_id").notNull(),
+  file: text("file").notNull(),
+  line: integer("line").notNull(),
+  lineText: text("line_text").notNull().default(""),
+  body: text("body").notNull(),
+  round: integer("round"),
+  createdAt: integer("created_at").notNull(),
+  updatedAt: integer("updated_at").notNull(),
+});
+
 export const settings = sqliteTable("settings", {
   key: text("key").primaryKey(),
   value: text("value", { mode: "json" }).$type<unknown>().notNull(),
@@ -157,7 +193,7 @@ CREATE TABLE IF NOT EXISTS changes (
   status TEXT NOT NULL, phase TEXT NOT NULL, iteration INTEGER NOT NULL DEFAULT 0, branch TEXT NOT NULL DEFAULT '',
   worktree_path TEXT NOT NULL DEFAULT '', base_commit TEXT NOT NULL DEFAULT '', lock_commit TEXT NOT NULL DEFAULT '',
   cost_usd REAL NOT NULL DEFAULT 0, tokens_in INTEGER NOT NULL DEFAULT 0, tokens_out INTEGER NOT NULL DEFAULT 0,
-  error TEXT NOT NULL DEFAULT '', pr_url TEXT NOT NULL DEFAULT '', explore INTEGER NOT NULL DEFAULT 0, applied_commit TEXT NOT NULL DEFAULT '', pipeline TEXT NOT NULL, state TEXT NOT NULL,
+  error TEXT NOT NULL DEFAULT '', pr_url TEXT NOT NULL DEFAULT '', explore INTEGER NOT NULL DEFAULT 0, applied_commit TEXT NOT NULL DEFAULT '', specs_local INTEGER NOT NULL DEFAULT 0, spec_archive TEXT NOT NULL DEFAULT '', pr_state TEXT NOT NULL DEFAULT '', applied_base TEXT NOT NULL DEFAULT '', shipped_at INTEGER, ship_note TEXT NOT NULL DEFAULT '', sync_conflicts TEXT NOT NULL DEFAULT '[]', parent_id TEXT NOT NULL DEFAULT '', estimate TEXT, pipeline TEXT NOT NULL, state TEXT NOT NULL,
   created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS phase_runs (
   id TEXT PRIMARY KEY, change_id TEXT NOT NULL, phase TEXT NOT NULL, iteration INTEGER NOT NULL, agent TEXT NOT NULL,
@@ -179,6 +215,10 @@ CREATE TABLE IF NOT EXISTS decisions (
   rationale TEXT NOT NULL, confidence REAL NOT NULL, override TEXT NOT NULL DEFAULT '', created_at INTEGER NOT NULL);
 CREATE INDEX IF NOT EXISTS decisions_change ON decisions(change_id);
 CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS review_comments (
+  id TEXT PRIMARY KEY, change_id TEXT NOT NULL, file TEXT NOT NULL, line INTEGER NOT NULL, line_text TEXT NOT NULL DEFAULT '',
+  body TEXT NOT NULL, round INTEGER, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL);
+CREATE INDEX IF NOT EXISTS review_comments_change ON review_comments(change_id);
 `;
 
 /** Additive column migrations for databases created by older versions. */
@@ -188,6 +228,16 @@ function migrate(sqlite: Database.Database) {
   if (!has("projects", "setup")) sqlite.exec("ALTER TABLE projects ADD COLUMN setup TEXT");
   if (!has("changes", "pr_url")) sqlite.exec("ALTER TABLE changes ADD COLUMN pr_url TEXT NOT NULL DEFAULT ''");
   if (!has("changes", "applied_commit")) sqlite.exec("ALTER TABLE changes ADD COLUMN applied_commit TEXT NOT NULL DEFAULT ''");
+  if (!has("changes", "specs_local")) sqlite.exec("ALTER TABLE changes ADD COLUMN specs_local INTEGER NOT NULL DEFAULT 0");
+  if (!has("changes", "spec_archive")) sqlite.exec("ALTER TABLE changes ADD COLUMN spec_archive TEXT NOT NULL DEFAULT ''");
+  const add = (col: string, def: string) => !has("changes", col) && sqlite.exec(`ALTER TABLE changes ADD COLUMN ${col} ${def}`);
+  add("pr_state", "TEXT NOT NULL DEFAULT ''");
+  add("applied_base", "TEXT NOT NULL DEFAULT ''");
+  add("shipped_at", "INTEGER");
+  add("ship_note", "TEXT NOT NULL DEFAULT ''");
+  add("sync_conflicts", "TEXT NOT NULL DEFAULT '[]'");
+  add("parent_id", "TEXT NOT NULL DEFAULT ''");
+  add("estimate", "TEXT");
   if (!has("changes", "explore")) sqlite.exec("ALTER TABLE changes ADD COLUMN explore INTEGER NOT NULL DEFAULT 0");
 }
 
@@ -198,7 +248,7 @@ export function openDb(file = join(DATA_DIR, "specloop.db")) {
   sqlite.pragma("busy_timeout = 5000");
   sqlite.exec(DDL);
   migrate(sqlite);
-  return drizzle(sqlite, { schema: { projects, changes, phaseRuns, events, testRuns, decisions, settings } });
+  return drizzle(sqlite, { schema: { projects, changes, phaseRuns, events, testRuns, decisions, settings, reviewComments } });
 }
 
 export type Db = ReturnType<typeof openDb>;

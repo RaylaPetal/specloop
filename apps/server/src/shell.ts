@@ -102,3 +102,21 @@ export function exec(cmd: string, args: string[], opts: { cwd: string; timeoutMs
 export function git(cwd: string, args: string[], timeoutMs?: number): Promise<string> {
   return exec("git", args, { cwd, timeoutMs });
 }
+
+/** Run git with argv and report its exit code instead of throwing (for commands whose exit code is the answer). */
+export function gitRun(cwd: string, args: string[], timeoutMs = 60_000): Promise<{ code: number; stdout: string }> {
+  return new Promise((resolve) => {
+    const child = spawn("git", args, { cwd, env: { ...process.env, GIT_TERMINAL_PROMPT: "0" }, stdio: ["ignore", "pipe", "pipe"] });
+    let out = "";
+    const timer = setTimeout(() => child.kill("SIGKILL"), timeoutMs);
+    child.stdout.on("data", (d) => (out += d));
+    child.on("close", (code) => {
+      clearTimeout(timer);
+      resolve({ code: code ?? 1, stdout: out });
+    });
+    child.on("error", () => {
+      clearTimeout(timer);
+      resolve({ code: 127, stdout: out });
+    });
+  });
+}

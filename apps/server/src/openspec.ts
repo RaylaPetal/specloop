@@ -1,6 +1,6 @@
 import { existsSync } from "node:fs";
-import { readdir, readFile, writeFile } from "node:fs/promises";
-import { join } from "node:path";
+import { cp, mkdir, readdir, readFile, rm, writeFile } from "node:fs/promises";
+import { dirname, join } from "node:path";
 import { exec, sh } from "./shell.js";
 
 /** Agents OpenSpec writes skills/commands for. */
@@ -79,6 +79,12 @@ export async function archiveChange(cwd: string, slug: string) {
   return exec("openspec", ["archive", slug, "-y"], { cwd, timeoutMs: T });
 }
 
+/** Folder name of the change's archived copy (`<date>-<slug>`), if it has been archived. */
+export async function archivedName(cwd: string, slug: string): Promise<string> {
+  const dir = await changeDocsDir(cwd, slug);
+  return dir && dir.includes(`${join("changes", "archive")}`) ? dir.split(/[\\/]/).pop()! : "";
+}
+
 /** Where the change's documents are now: the active folder, or its archived copy. */
 export async function changeDocsDir(cwd: string, slug: string): Promise<string | null> {
   const active = join(cwd, openspecChangeDir(slug));
@@ -87,6 +93,46 @@ export async function changeDocsDir(cwd: string, slug: string): Promise<string |
   if (!existsSync(archive)) return null;
   const hit = (await readdir(archive)).filter((d) => d.endsWith(`-${slug}`)).sort().pop();
   return hit ? join(archive, hit) : null;
+}
+
+/**
+ * True when the repository git-ignores openspec/: the maintainer keeps specs in their own checkout, outside git.
+ * Then a change's worktree starts without them and its commits can't carry them, so Specloop copies them in and out.
+ */
+export async function specsIgnored(repo: string): Promise<boolean> {
+  return (await sh("git check-ignore -q openspec/config.yaml", { cwd: repo })).code === 0;
+}
+
+/** Copies the checkout's OpenSpec setup and specs (not other changes or the archive) into a fresh worktree. */
+export async function seedLocalSpecs(repo: string, worktree: string) {
+  const from = join(repo, "openspec");
+  const to = join(worktree, "openspec");
+  await mkdir(to, { recursive: true });
+  for (const entry of await readdir(from)) {
+    if (entry === "changes") continue;
+    await cp(join(from, entry), join(to, entry), { recursive: true, force: true });
+  }
+  await mkdir(join(to, "changes", "archive"), { recursive: true });
+}
+
+/**
+ * Mirrors the change's documents from the worktree into the checkout's openspec/changes/<slug> (replacing what was
+ * there), and the OpenSpec config too when the checkout has none yet. The worktree's copy may already be archived
+ * (older runs archived on the branch); it still lands as the active change, ready to archive in the checkout.
+ */
+export async function syncLocalChange(worktree: string, repo: string, slug: string): Promise<string | null> {
+  const src = await changeDocsDir(worktree, slug);
+  if (!src) return null;
+  const root = join(repo, "openspec");
+  if (!isOpenSpecRepo(repo)) {
+    await mkdir(join(root, "specs"), { recursive: true });
+    await cp(join(worktree, "openspec", "config.yaml"), join(root, "config.yaml"));
+  }
+  const dest = join(repo, openspecChangeDir(slug));
+  await rm(dest, { recursive: true, force: true });
+  await mkdir(dirname(dest), { recursive: true });
+  await cp(src, dest, { recursive: true });
+  return dest;
 }
 
 /** Pathspecs that hide OpenSpec documents and its generated agent files from code diffs. */

@@ -11,8 +11,8 @@ const KEY = "specloop.welcome.dismissed";
 function CopyLine({ cmd }: { cmd: string }) {
   const [copied, setCopied] = useState(false);
   return (
-    <div className="flex items-center gap-2 rounded-md bg-ink px-3 py-1.5 font-mono text-[12.5px] text-[#dfe7f0]">
-      <span className="select-all text-[#8fa3b8]">$</span>
+    <div className="flex items-center gap-2 rounded-md bg-console px-3 py-1.5 font-mono text-[12.5px] text-console-ink">
+      <span className="select-all text-console-faint">$</span>
       <code className="min-w-0 flex-1 truncate select-all">{cmd}</code>
       <button
         onClick={() => {
@@ -20,7 +20,7 @@ function CopyLine({ cmd }: { cmd: string }) {
           setCopied(true);
           setTimeout(() => setCopied(false), 1500);
         }}
-        className="shrink-0 text-[#8fa3b8] hover:text-white"
+        className="shrink-0 text-console-faint hover:text-console-ink"
         aria-label={`Copy ${cmd}`}
       >
         {copied ? <Check size={14} /> : <Copy size={14} />}
@@ -51,7 +51,7 @@ const AGENTS = [
 function AgentCard({ a, status }: { a: (typeof AGENTS)[number]; status?: AgentAvailability }) {
   const ok = !!status?.available;
   return (
-    <div className={cn("rounded-lg border bg-white px-4 py-3.5", ok ? "border-pass/50" : "border-rule")}>
+    <div className={cn("rounded-lg border bg-card px-4 py-3.5", ok ? "border-pass/50" : "border-rule")}>
       <div className="mb-2.5 flex items-center gap-2">
         {ok ? <CheckCircle2 size={17} className="text-pass" /> : <Circle size={17} className="text-rule-strong" />}
         <h3 className="font-semibold">{a.name}</h3>
@@ -85,7 +85,7 @@ export function Welcome() {
 
   if (dismissed)
     return (
-      <div className="mb-5 flex flex-wrap items-center gap-3 rounded-lg border border-wait/40 bg-wait-soft px-4 py-2.5 text-sm text-[#7a5508]">
+      <div className="mb-5 flex flex-wrap items-center gap-3 rounded-lg border border-wait/40 bg-wait-soft px-4 py-2.5 text-sm text-wait-ink">
         <span>No agent connected yet, so changes can't run (the demo still works).</span>
         <button onClick={() => { localStorage.removeItem(KEY); setDismissed(false); }} className="font-medium underline-offset-2 hover:underline">
           Show me how

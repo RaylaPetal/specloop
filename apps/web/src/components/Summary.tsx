@@ -3,6 +3,7 @@ import type { ChangeDetail, PhaseOutput } from "@specloop/shared";
 import { CheckCircle2, FileCode2, FlaskConical, MessageSquareText, Scale } from "lucide-react";
 import { api } from "../api";
 import { cn, duration, money } from "./ui";
+import { range } from "./Estimate";
 
 type Tab = "Code changes" | "Tests" | "Decisions";
 
@@ -13,7 +14,7 @@ function lastOutput<P extends "implement" | "review">(detail: ChangeDetail, phas
 
 function Tile({ icon, title, onClick, children }: { icon: React.ReactNode; title: string; onClick?: () => void; children: React.ReactNode }) {
   return (
-    <button onClick={onClick} disabled={!onClick} className={cn("min-w-0 rounded-lg border border-rule bg-white px-4 py-3 text-left", onClick && "hover:border-rule-strong")}>
+    <button onClick={onClick} disabled={!onClick} className={cn("min-w-0 rounded-lg border border-rule bg-card px-4 py-3 text-left", onClick && "hover:border-rule-strong")}>
       <h3 className="mb-1 flex items-center gap-1.5 text-xs font-semibold uppercase tracking-wide text-ink-faint">
         {icon} {title}
       </h3>
@@ -42,7 +43,8 @@ export function ChangeSummary({ detail, onOpenTab }: { detail: ChangeDetail; onO
       <div className="mb-3 flex flex-wrap items-baseline gap-x-4 gap-y-1">
         <h2 className="text-[15px] font-semibold">What was done</h2>
         <p className="text-xs text-ink-faint tabular-nums">
-          {change.iteration} round{change.iteration === 1 ? "" : "s"} · {duration(change.updatedAt - change.createdAt)} · {change.costUsd ? money(change.costUsd) : "no cost reported"}
+          {change.iteration} round{change.iteration === 1 ? "" : "s"} · {duration(change.updatedAt - change.createdAt)} ·{" "}
+          {change.estimate ? `Estimated ${range(change.estimate)}, spent ${money(change.costUsd)}` : change.costUsd ? money(change.costUsd) : "no cost reported"}
         </p>
       </div>
       {impl?.summary && <p className="mb-4 max-w-[80ch] leading-relaxed">{impl.summary}</p>}

@@ -71,10 +71,51 @@ export function normalizePipeline<T extends PipelineConfig | null>(p: T): T {
  * Which human checkpoint a change in `awaiting_approval` is stopped at, from where the engine left it:
  * the exploration is done (proposal next), the proposal is done (design next) or the tasks are done (tests next).
  */
-export type Gate = "exploration" | "proposal" | "tasks";
-export function gateOf(c: Pick<Change, "status" | "phase">): Gate | null {
+export type Gate = "exploration" | "proposal" | "tasks" | "sync";
+export function gateOf(c: Pick<Change, "status" | "phase"> & { syncConflicts?: string[] }): Gate | null {
   if (c.status !== "awaiting_approval") return null;
+  if (c.syncConflicts?.length) return "sync";
   return c.phase === "propose" ? "exploration" : c.phase === "design" ? "proposal" : "tasks";
+}
+
+/**
+ * What became of a finished change: nothing yet, a pull request is open, its edits were applied to the base checkout,
+ * or its work is in the base branch (shipped).
+ */
+export type Delivery = "none" | "pr" | "applied" | "shipped";
+export type PrState = "" | "open" | "closed" | "merged";
+
+export function deliveryOf(c: Pick<Change, "shippedAt" | "appliedCommit" | "prUrl" | "prState">): Delivery {
+  if (c.shippedAt) return "shipped";
+  if (c.appliedCommit) return "applied";
+  if (c.prUrl && c.prState !== "closed") return "pr";
+  return "none";
+}
+
+/** Cost range for a change before it runs, from past runs of the same phases, agents and models. */
+export interface CostEstimate {
+  low: number;
+  high: number;
+  /** Phases with no history at all; the range leaves them out. */
+  unknownPhases: Phase[];
+  /** Where the history came from: this project only, all projects, or some phases each. */
+  scope: "project" | "all" | "mixed";
+}
+
+/** A maintainer's comment on one line of a change's diff, sent to the implement agent with a review round. */
+export interface ReviewComment {
+  id: string;
+  changeId: string;
+  file: string;
+  /** Line number on the new side of the diff. */
+  line: number;
+  /** That line's text when the comment was written, to spot outdated comments. */
+  lineText: string;
+  body: string;
+  /** Review round it was sent with; null while pending. */
+  round: number | null;
+  createdAt: number;
+  updatedAt: number;
 }
 
 export const DEFAULT_PIPELINE: PipelineConfig = {
@@ -184,6 +225,31 @@ export interface Change {
   prUrl: string;
   /** Branch commit last applied to the base branch's checkout as uncommitted edits ("Apply to <base>"), if any. */
   appliedCommit: string;
+  /**
+   * The repository git-ignores openspec/: the change's documents are kept in sync with openspec/changes/<slug> in
+   * the maintainer's checkout instead of being committed, and archiving happens there.
+   */
+  specsLocal: boolean;
+  /** Archived OpenSpec folder (`<date>-<slug>` under openspec/changes/archive), once the change's spec is archived. */
+  specArchive: string;
+  /** State of the change's pull request, as last seen on GitHub. */
+  prState: PrState;
+  /** Base branch commit when the change was applied to the base checkout. */
+  appliedBase: string;
+  /** When the change's work reached the base branch (PR merged, applied edits committed, or marked by hand). */
+  shippedAt: number | null;
+  /** What shipping couldn't clean up (a worktree with uncommitted edits kept, its files listed). */
+  shipNote: string;
+  /** Files left in conflict by a Sync with base the maintainer resolves. */
+  syncConflicts: string[];
+  /** The change this one follows up on. */
+  parentId: string;
+  /** Cost estimate when the change was created. */
+  estimate: CostEstimate | null;
+  /** Only in the board list, while running: the agent's latest step. */
+  lastStep?: LastStep | null;
+  /** Derived from the fields above (see deliveryOf). */
+  delivery: Delivery;
   /** Started with an exploration (and a pause for the human) before the proposal. */
   explore: boolean;
   pipeline: PipelineConfig;
@@ -271,6 +337,35 @@ export interface ChangeDetail {
   decisions: Decision[];
   /** Acceptance test files locked after the tests phase. */
   lockedFiles: string[];
+  /** Commits the base branch has that the change's branch lacks, and the files merging them would conflict in. */
+  behind: { count: number; conflicts: string[] } | null;
+  /** The branch has commits its pull request doesn't (after a rerun or a sync): Push updates sends them. */
+  unpushed: boolean;
+  /** The change this one follows up on, and the changes that follow up on this one. */
+  parent: ChangeLink | null;
+  followUps: ChangeLink[];
+}
+
+export type ChangeLink = Pick<Change, "id" | "title" | "status" | "delivery" | "branch">;
+
+/** The latest thing a running change's agent did, for the board. */
+export interface LastStep {
+  kind: "tool" | "command" | "file";
+  title: string;
+  at: number;
+}
+
+/** One OpenSpec capability of a project: `openspec/specs/<path>/spec.md`. */
+export interface Capability {
+  path: string;
+  purpose: string;
+  requirements: string[];
+}
+
+/** A non-blocking issue from a change's last review, offered to its follow-ups. */
+export interface LeftoverIssue {
+  file: string;
+  description: string;
 }
 
 /** A model an agent can run, as reported by that agent's own CLI/SDK for this account. */

@@ -87,6 +87,8 @@ describe("push & open PR", () => {
     expect(res.status).toBe(200);
     expect(body).toMatchObject({ url: "https://github.com/acme/demo/pull/7", created: true });
     expect(store.getChange(row.id)!.prUrl).toBe(body.url);
+    expect(store.getChange(row.id)!.prState).toBe("open");
+    expect(store.getChange(row.id)!.delivery).toBe("pr");
 
     // The branch reached the remote at the change's HEAD.
     const head = await git(done.worktreePath, ["rev-parse", "HEAD"]);

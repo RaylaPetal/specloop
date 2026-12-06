@@ -1,7 +1,8 @@
-import { and, asc, desc, eq, gt } from "drizzle-orm";
+import { and, asc, desc, eq, gt, sql } from "drizzle-orm";
 import { nanoid } from "nanoid";
 import { EventEmitter } from "node:events";
 import {
+  deliveryOf,
   DEFAULT_PIPELINE,
   PipelineConfigSchema,
   normalizePipeline,
@@ -11,12 +12,15 @@ import {
   type EventKind,
   type PhaseRun,
   type PipelineConfig,
+  type ReviewComment,
+  type ChangeLink,
+  type LeftoverIssue,
   type Project,
   type ProjectSetup,
   type StreamMessage,
   type TestRun,
 } from "@specloop/shared";
-import { changes, decisions, emptyState, events, phaseRuns, projects, settings, testRuns, type Db, type EngineState } from "./db.js";
+import { changes, decisions, emptyState, events, phaseRuns, projects, reviewComments, settings, testRuns, type Db, type EngineState } from "./db.js";
 
 /** Rows saved by older versions predate some pipeline phases. */
 const withPipeline = <T extends { pipeline: PipelineConfig | null }>(r: T): T => ({ ...r, pipeline: normalizePipeline(r.pipeline) });
@@ -70,18 +74,18 @@ export class Store {
   }
 
   // ---- changes
-  private toChange(row: typeof changes.$inferSelect): Change {
+  private toChange(row: typeof changes.$inferSelect & { delivery: Change["delivery"] }): Change {
     const { state: _s, ...rest } = row;
     return rest as Change;
   }
   listChanges(projectId?: string): Change[] {
     const q = this.db.select().from(changes);
     const rows = (projectId ? q.where(eq(changes.projectId, projectId)) : q).orderBy(desc(changes.updatedAt)).all();
-    return rows.map((r) => this.toChange(withPipeline(r)));
+    return rows.map((r) => this.toChange(withPipeline({ ...r, syncConflicts: r.syncConflicts ?? [], delivery: deliveryOf(r) })));
   }
   getChangeRow(id: string) {
     const r = this.db.select().from(changes).where(eq(changes.id, id)).get();
-    return r && withPipeline({ ...r, state: { ...emptyState(), ...r.state } });
+    return r && withPipeline({ ...r, syncConflicts: r.syncConflicts ?? [], state: { ...emptyState(), ...r.state }, delivery: deliveryOf(r) });
   }
   getChange(id: string): Change | undefined {
     const r = this.getChangeRow(id);
@@ -106,8 +110,81 @@ export class Store {
     this.updateChange(id, { costUsd: r.costUsd + u.costUsd, tokensIn: r.tokensIn + u.tokensIn, tokensOut: r.tokensOut + u.tokensOut });
   }
   deleteChange(id: string) {
-    for (const t of [events, phaseRuns, testRuns, decisions] as const) this.db.delete(t).where(eq(t.changeId, id)).run();
+    for (const t of [events, phaseRuns, testRuns, decisions, reviewComments] as const) this.db.delete(t).where(eq(t.changeId, id)).run();
     this.db.delete(changes).where(eq(changes.id, id)).run();
+  }
+
+  // ---- cost history
+  /**
+   * What one phase cost each finished change, run with this agent and model: one total per change (all its runs of
+   * that phase summed). In one project, or in all of them.
+   */
+  phaseTotals(phase: string, agent: string, model: string, projectId?: string): number[] {
+    const rows = this.db
+      .select({ total: sql<number>`sum(${phaseRuns.costUsd})` })
+      .from(phaseRuns)
+      .innerJoin(changes, eq(changes.id, phaseRuns.changeId))
+      .where(
+        and(
+          eq(phaseRuns.phase, phase),
+          eq(phaseRuns.agent, agent),
+          eq(phaseRuns.model, model),
+          eq(changes.status, "done"),
+          projectId ? eq(changes.projectId, projectId) : undefined,
+        ),
+      )
+      .groupBy(phaseRuns.changeId)
+      .all();
+    return rows.map((r) => Number(r.total) || 0);
+  }
+
+  // ---- follow-ups
+  /** The minor issues the change's last successful review reported. */
+  leftoverIssues(changeId: string): LeftoverIssue[] {
+    const review = this.listRuns(changeId).filter((r) => r.phase === "review" && r.status === "succeeded").pop();
+    const issues = ((review?.output as { issues?: { severity: string; file: string; description: string }[] } | null)?.issues ?? []);
+    return issues.filter((i) => i.severity !== "blocking").map(({ file, description }) => ({ file, description }));
+  }
+  /** The change's last successful implement summary. */
+  lastSummary(changeId: string): string {
+    const run = this.listRuns(changeId).filter((r) => r.phase === "implement" && r.status === "succeeded").pop();
+    return (run?.output as { summary?: string } | null)?.summary ?? "";
+  }
+  link(id: string): ChangeLink | null {
+    const c = this.getChange(id);
+    return c ? { id: c.id, title: c.title, status: c.status, delivery: c.delivery, branch: c.branch } : null;
+  }
+  followUps(id: string): ChangeLink[] {
+    return this.listChanges()
+      .filter((c) => c.parentId === id)
+      .map((c) => ({ id: c.id, title: c.title, status: c.status, delivery: c.delivery, branch: c.branch }));
+  }
+
+  // ---- review comments
+  listComments(changeId: string): ReviewComment[] {
+    return this.db.select().from(reviewComments).where(eq(reviewComments.changeId, changeId)).orderBy(asc(reviewComments.createdAt)).all() as ReviewComment[];
+  }
+  addComment(c: Pick<ReviewComment, "changeId" | "file" | "line" | "lineText" | "body">): ReviewComment {
+    const now = Date.now();
+    const row: ReviewComment = { ...c, id: nanoid(10), round: null, createdAt: now, updatedAt: now };
+    this.db.insert(reviewComments).values(row).run();
+    return row;
+  }
+  /** Edits or deletes a pending comment; sent comments are history and stay as they were. */
+  updateComment(changeId: string, id: string, body: string): ReviewComment | null {
+    const c = this.listComments(changeId).find((x) => x.id === id);
+    if (!c || c.round !== null) return null;
+    this.db.update(reviewComments).set({ body, updatedAt: Date.now() }).where(eq(reviewComments.id, id)).run();
+    return { ...c, body };
+  }
+  deleteComment(changeId: string, id: string): boolean {
+    const c = this.listComments(changeId).find((x) => x.id === id);
+    if (!c || c.round !== null) return false;
+    this.db.delete(reviewComments).where(eq(reviewComments.id, id)).run();
+    return true;
+  }
+  stampComments(ids: string[], round: number) {
+    for (const id of ids) this.db.update(reviewComments).set({ round }).where(eq(reviewComments.id, id)).run();
   }
 
   // ---- phase runs

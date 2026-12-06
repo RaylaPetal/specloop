@@ -58,6 +58,8 @@ describe("apply to the base branch, uncommitted", () => {
     expect(status).toContain("A  src/slugify.js");
     expect(status).toContain("?? NOTES.txt");
     expect(store.getChange(change.id)!.appliedCommit).toBe(branchBefore);
+    expect(store.getChange(change.id)!.appliedBase).toBe(mainBefore);
+    expect(store.getChange(change.id)!.delivery).toBe("applied");
   }, 90_000);
 
   it("touches nothing when the change conflicts with the base branch", async () => {

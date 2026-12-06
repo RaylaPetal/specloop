@@ -4,6 +4,8 @@ import { Bell, BellOff, FolderGit2, LayoutGrid, SlidersHorizontal } from "lucide
 import { api } from "../api";
 import { useChangeNotifications } from "../notifications";
 import { AGENT_LABEL } from "./status";
+import { ThemeSelect } from "./ThemeSelect";
+import { GlobalKeys } from "./Keys";
 import { cn } from "./ui";
 
 function Mark() {
@@ -69,11 +71,13 @@ export function Shell() {
               <BellOff size={13} /> Notifications blocked
             </p>
           )}
-          <p className="pt-2 text-ink-faint">Runs on this machine only.</p>
+          <ThemeSelect compact className="-ml-0.5 pt-1" />
+          <p className="pt-1 text-ink-faint">Runs on this machine only.</p>
         </div>
       </aside>
       <main className="drafting min-w-0 flex-1 overflow-y-auto">
         <Outlet />
+        <GlobalKeys />
       </main>
     </div>
   );

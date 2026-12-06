@@ -50,7 +50,7 @@ function EventRow({ e }: { e: AgentEvent }) {
           <pre
             className={cn(
               "mt-1 max-h-80 overflow-auto whitespace-pre-wrap break-words text-[12.5px] leading-relaxed",
-              mono || e.kind === "error" ? "rounded-md bg-ink px-3 py-2 font-mono text-[#dfe7f0]" : "font-sans text-ink-soft",
+              mono || e.kind === "error" ? "rounded-md bg-console px-3 py-2 font-mono text-console-ink" : "font-sans text-ink-soft",
               e.kind === "thinking" && "italic",
             )}
           >
@@ -141,7 +141,7 @@ export function EventFeed({ events, runs }: { events: AgentEvent[]; runs: PhaseR
           <button
             key={f.id}
             onClick={() => setFilter(f.id)}
-            className={cn("rounded-full px-2.5 py-0.5 text-xs", filter === f.id ? "bg-ink text-white" : "text-ink-soft hover:bg-rule/60")}
+            className={cn("rounded-full px-2.5 py-0.5 text-xs", filter === f.id ? "bg-ink text-sheet" : "text-ink-soft hover:bg-rule/60")}
           >
             {f.label}
           </button>

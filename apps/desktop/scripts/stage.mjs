@@ -19,6 +19,8 @@ const desktopPkg = JSON.parse(readFileSync(join(desktop, "package.json"), "utf8"
 
 /** Packages kept out of the bundle, installed as real dependencies in the staged app. */
 const EXTERNAL = ["better-sqlite3", "@anthropic-ai/claude-agent-sdk", "@openai/codex-sdk"];
+/** The desktop app's own unbundled dependencies (electron-updater loads parts of itself lazily). */
+const DESKTOP_EXTERNAL = ["electron-updater"];
 
 // pnpm's npm_config_* settings confuse the plain npm install below.
 const cleanEnv = Object.fromEntries(Object.entries(process.env).filter(([k]) => !k.toLowerCase().startsWith("npm_config_")));
@@ -47,7 +49,7 @@ await build({
   platform: "node",
   target: "node22",
   outExtension: { ".js": ".js" },
-  external: ["electron", ...EXTERNAL],
+  external: ["electron", ...EXTERNAL, ...DESKTOP_EXTERNAL],
   // Bundled CommonJS packages still call require().
   banner: { js: "import { createRequire as __cr } from 'node:module'; const require = __cr(import.meta.url);" },
   sourcemap: "linked",
@@ -55,8 +57,11 @@ await build({
 });
 
 // Same versions the server is developed and tested with.
-const versionOf = (name) => JSON.parse(readFileSync(join(serverDir, "node_modules", name, "package.json"), "utf8")).version;
-const dependencies = Object.fromEntries(EXTERNAL.map((n) => [n, versionOf(n)]));
+const versionOf = (dir, name) => JSON.parse(readFileSync(join(dir, "node_modules", name, "package.json"), "utf8")).version;
+const dependencies = Object.fromEntries([
+  ...EXTERNAL.map((n) => [n, versionOf(serverDir, n)]),
+  ...DESKTOP_EXTERNAL.map((n) => [n, versionOf(desktop, n)]),
+]);
 
 writeFileSync(
   join(stage, "package.json"),

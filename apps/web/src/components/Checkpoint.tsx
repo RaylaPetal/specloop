@@ -4,6 +4,7 @@ import { marked } from "marked";
 import { gateOf, type ChangeDetail, type PhaseOutput } from "@specloop/shared";
 import { ArrowRight, Check, Compass, FileText, Loader2, MessageSquareText, Pencil } from "lucide-react";
 import { api } from "../api";
+import { SyncCheckpoint } from "./Sync";
 import { Button, cn, Textarea } from "./ui";
 
 /** Latest successful output of a phase. */
@@ -28,6 +29,7 @@ export function Checkpoint({ detail, onOpenTab }: { detail: ChangeDetail; onOpen
   const gate = gateOf(detail.change);
   if (gate === "exploration") return <ExplorationReview detail={detail} onOpenTab={onOpenTab} />;
   if (gate === "proposal") return <ProposalReview detail={detail} onOpenTab={onOpenTab} />;
+  if (gate === "sync") return <SyncCheckpoint detail={detail} card={(o) => <Card {...o} />} />;
   return null;
 }
 
@@ -204,7 +206,7 @@ function Brief({ title, html }: { title: string; html: string }) {
   useLayoutEffect(() => setClipped(!!box.current && box.current.scrollHeight > box.current.clientHeight + 1), [html]);
   const cut = clipped && !all;
   return (
-    <div className="min-w-0 rounded-lg border border-rule bg-white px-4 py-3">
+    <div className="min-w-0 rounded-lg border border-rule bg-card px-4 py-3">
       <h3 className="mb-1.5 text-xs font-semibold uppercase tracking-wide text-ink-faint">{title}</h3>
       <div ref={box} className={cn("relative text-sm", !all && "max-h-40 overflow-hidden")}>
         {/* Content comes from files the agents wrote in a local worktree the user owns. */}
@@ -234,7 +236,7 @@ function ExplorationReview({ detail, onOpenTab }: { detail: ChangeDetail; onOpen
         {!!out?.approaches.length && (
           <div className="grid gap-3 md:grid-cols-2 xl:grid-cols-3">
             {out.approaches.map((a) => (
-              <div key={a.name} className="rounded-lg border border-rule bg-white px-4 py-3">
+              <div key={a.name} className="rounded-lg border border-rule bg-card px-4 py-3">
                 <h3 className="font-medium">{a.name}</h3>
                 <p className="mt-1 text-sm text-ink-soft">{a.summary}</p>
                 <p className="mt-1.5 text-xs text-ink-faint">{a.tradeoffs}</p>

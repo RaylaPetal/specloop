@@ -49,7 +49,7 @@ export async function applyToBase(store: Store, id: string): Promise<{ base: str
       throw new PrError(`Could not apply the change to ${checkout}. ${errText(e)}`, 409);
     });
     const files = (await git(checkout, ["diff", "--cached", "--name-only"])).split("\n").filter(Boolean);
-    store.updateChange(id, { appliedCommit: await git(repo, ["rev-parse", change.branch]) });
+    store.updateChange(id, { appliedCommit: await git(repo, ["rev-parse", change.branch]), appliedBase: await git(repo, ["rev-parse", base]) });
     store.addEvent(id, null, "status", `Applied to ${base} as uncommitted changes`, `${files.length} file(s) staged in ${checkout}. Nothing was committed or pushed.`);
     return { base, checkout, files };
   } catch (e) {

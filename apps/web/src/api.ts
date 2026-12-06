@@ -9,6 +9,10 @@ import type {
   Phase,
   PipelineConfig,
   Project,
+  ReviewComment,
+  LeftoverIssue,
+  Capability,
+  CostEstimate,
   StreamMessage,
   ModelCatalog,
   ToolId,
@@ -25,6 +29,14 @@ async function req<T>(method: string, path: string, body?: unknown): Promise<T> 
   const data = ct.includes("json") ? await res.json() : await res.text();
   if (!res.ok) throw new Error(typeof data === "object" && data && "error" in data ? String(data.error) : res.statusText);
   return data as T;
+}
+
+export type LimitKey = "changes" | "claude" | "codex";
+export type Limits = Record<LimitKey, { value: number; source: "env" | "setting" | "default" }>;
+
+export interface WorktreeUsage {
+  totalBytes: number;
+  worktrees: { changeId: string; title: string; status: Change["status"]; delivery: Change["delivery"]; path: string; bytes: number }[];
 }
 
 export type ProjectInput = Omit<Project, "id" | "createdAt" | "setup">;
@@ -47,7 +59,14 @@ export const api = {
   installTool: (id: ToolId) => req<ToolStatus>("POST", `/tools/${id}/install`),
   demo: () => req<{ projectId: string; changeId: string }>("POST", "/demo"),
   changes: () => req<Change[]>("GET", "/changes"),
-  createChange: (c: { projectId: string; title: string; request: string; pipeline?: PipelineConfig; explore?: boolean }) =>
+  limits: () => req<Limits>("GET", "/settings/limits"),
+  saveLimits: (l: Partial<Record<LimitKey, number>>) => req<Limits>("PUT", "/settings/limits", l),
+  estimate: (projectId: string, pipeline: PipelineConfig | undefined, explore: boolean) =>
+    req<{ estimate: CostEstimate | null }>("GET", `/projects/${projectId}/estimate?${new URLSearchParams({ ...(pipeline ? { pipeline: JSON.stringify(pipeline) } : {}), explore: explore ? "1" : "0" })}`),
+  specs: (projectId: string) => req<{ local: boolean; capabilities: Capability[] }>("GET", `/projects/${projectId}/specs`),
+  spec: (projectId: string, path: string) => req<{ path: string; text: string }>("GET", `/projects/${projectId}/specs/${path.split("/").map(encodeURIComponent).join("/")}`),
+  leftoverIssues: (id: string) => req<LeftoverIssue[]>("GET", `/changes/${id}/leftover-issues`),
+  createChange: (c: { projectId: string; title: string; request: string; pipeline?: PipelineConfig; explore?: boolean; parentId?: string; issues?: number[] }) =>
     req<Change>("POST", "/changes", c),
   change: (id: string) => req<ChangeDetail>("GET", `/changes/${id}`),
   docs: (id: string) => req<Record<string, string>>("GET", `/changes/${id}/docs`),
@@ -60,6 +79,17 @@ export const api = {
   saveDoc: (id: string, file: string, content: string) => req("PUT", `/changes/${id}/docs`, { file, content }),
   retry: (id: string, phase: Phase, instruction = "") => req<Change>("POST", `/changes/${id}/retry`, { phase, instruction }),
   applyToBase: (id: string) => req<{ base: string; checkout: string; files: string[]; change: Change }>("POST", `/changes/${id}/apply`),
+  sync: (id: string, mode: "merge" | "manual" | "agent") => req<{ change: Change }>("POST", `/changes/${id}/sync`, { mode }),
+  ship: (id: string) => req<{ change: Change }>("POST", `/changes/${id}/ship`),
+  unship: (id: string) => req<{ change: Change }>("POST", `/changes/${id}/unship`),
+  worktreeUsage: () => req<WorktreeUsage>("GET", "/worktrees/usage"),
+  cleanupWorktrees: () => req<{ removed: string[]; kept: { changeId: string; title: string; files: string[] }[]; freedBytes: number; usage: WorktreeUsage }>("POST", "/worktrees/cleanup"),
+  archiveSpec: (id: string) => req<{ archive: string; change: Change }>("POST", `/changes/${id}/archive-spec`),
+  comments: (id: string) => req<ReviewComment[]>("GET", `/changes/${id}/comments`),
+  addComment: (id: string, c: { file: string; line: number; lineText: string; body: string }) => req<ReviewComment>("POST", `/changes/${id}/comments`, c),
+  editComment: (id: string, cid: string, body: string) => req<ReviewComment>("PATCH", `/changes/${id}/comments/${cid}`, { body }),
+  deleteComment: (id: string, cid: string) => req<{ ok: true }>("DELETE", `/changes/${id}/comments/${cid}`),
+  sendReview: (id: string, note: string) => req<Change>("POST", `/changes/${id}/review`, { note }),
   openPr: (id: string) => req<{ url: string; created: boolean; change: Change }>("POST", `/changes/${id}/pr`),
   deleteChange: (id: string, deleteBranch: boolean) => req("DELETE", `/changes/${id}?deleteBranch=${deleteBranch ? 1 : 0}`),
   override: (id: string, text: string) => req("POST", `/decisions/${id}/override`, { text }),
@@ -76,8 +106,11 @@ export function useBoardStream() {
       if (msg.type !== "change") return;
       qc.setQueryData<Change[]>(["changes"], (old) => {
         if (!old) return old;
+        const prev = old.find((c) => c.id === msg.change.id);
         const rest = old.filter((c) => c.id !== msg.change.id);
-        return [msg.change, ...rest].sort((a, b) => b.updatedAt - a.updatedAt);
+        // The stream doesn't carry the live line; keep the last one while the change still runs.
+        const next = { ...msg.change, lastStep: msg.change.status === "running" ? (prev?.lastStep ?? null) : null };
+        return [next, ...rest].sort((a, b) => b.updatedAt - a.updatedAt);
       });
     };
     return () => es.close();

@@ -7,3 +7,10 @@ data/
 # Desktop app build output
 apps/desktop/stage/
 apps/desktop/release/
+
+# Local OpenSpec workspace and the agent skills/commands `openspec init` generates
+openspec/
+.claude/
+.agents/
+.cline/
+.clinerules/

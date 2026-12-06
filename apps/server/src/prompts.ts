@@ -1,4 +1,4 @@
-import type { AgentPhase, Change, Decision, Project } from "@specloop/shared";
+import type { AgentPhase, Capability, Change, Decision, Project, ReviewComment } from "@specloop/shared";
 import type { EngineState } from "./db.js";
 
 /** OpenSpec change folder (moves to openspec/changes/archive/<date>-<slug> once archived). */
@@ -29,9 +29,45 @@ interface Ctx {
   baseCommit: string;
   /** Instructions and project context from the OpenSpec CLI for this phase. */
   guide: string;
+  /** The finished change this one follows up on. */
+  parent?: ParentContext;
+  /** Existing capabilities that look related to the request (explore and propose only). */
+  related?: Capability[];
 }
 
-function header({ project, change, state, decisions, guide }: Ctx) {
+function relatedBlock(related: Capability[] | undefined) {
+  if (!related) return "";
+  if (!related.length)
+    return "\n## Related capabilities\nNo existing capability looked related to this request by name. You may still search `openspec/specs/` yourself.\n";
+  return `
+## Related capabilities
+Existing specs that look related to this request, picked by name. Read the ones that matter before writing; you may also search \`openspec/specs/\` yourself.
+${related
+  .map((c) => `- \`openspec/specs/${c.path}/spec.md\`${c.purpose ? `: ${c.purpose.replace(/\s+/g, " ").slice(0, 300)}` : ""}${c.requirements.length ? `\n  Requirements: ${c.requirements.join("; ")}` : ""}`)
+  .join("\n")}
+`;
+}
+
+export interface ParentContext {
+  title: string;
+  summary: string;
+  files: string[];
+  /** Where the parent's OpenSpec documents are, said in words the agent can act on. */
+  docs: string;
+  /** This change's branch starts from the parent's (unshipped) branch. */
+  onParentBranch: boolean;
+}
+
+function parentBlock(p: ParentContext) {
+  return `
+## Follows up on: ${p.title}
+This change continues an earlier, finished change. Build on what it did; don't redo it.${p.summary.trim() ? `\nWhat it did: ${p.summary.trim()}` : ""}
+Files it changed: ${p.files.length ? p.files.map((f) => `\`${f}\``).join(", ") : "(none recorded)"}
+Its spec documents: ${p.docs}
+${p.onParentBranch ? "Its commits are already on this branch (it hasn't shipped yet).\n" : ""}`;
+}
+
+function header({ project, change, state, decisions, guide, parent }: Ctx) {
   const overrides = decisions.filter((d) => d.override.trim());
   const extra = project.extraRepos.length
     ? `\nOther repositories you may read for context:\n${project.extraRepos.map((r) => `- ${r}`).join("\n")}\n`
@@ -44,7 +80,7 @@ ${change.request.trim()}
 ## OpenSpec change
 Name \`${change.slug}\`, folder \`${changeDir(change)}/\`: proposal.md, specs/<capability>/spec.md (delta specs), design.md, tasks.md.
 Existing specs of the system live in \`openspec/specs/\` (\`openspec list --specs\`).
-${extra}${project.notes.trim() ? `\n## Project notes (from the maintainer, always follow)\n${project.notes.trim()}\n` : ""}${
+${parent ? parentBlock(parent) : ""}${extra}${project.notes.trim() ? `\n## Project notes (from the maintainer, always follow)\n${project.notes.trim()}\n` : ""}${
     overrides.length
       ? `\n## Human overrides (these supersede earlier decisions)\n${overrides
           .map((d) => `- On "${d.question}": ${d.override.trim()} (previously decided: ${d.decision})`)
@@ -63,6 +99,19 @@ ${extra}${project.notes.trim() ? `\n## Project notes (from the maintainer, alway
 
 const NO_CODE = "Do NOT modify source code or tests in this phase; only write the OpenSpec artifacts named above.";
 
+/**
+ * The maintainer's code review as implement feedback: their overall note first, then each line comment with where it
+ * is and the line it was written on.
+ */
+export function reviewFeedback(note: string, comments: Pick<ReviewComment, "file" | "line" | "lineText" | "body">[]): string {
+  const parts: string[] = [];
+  if (note.trim()) parts.push(note.trim());
+  for (const c of comments) {
+    parts.push(`### ${c.file}:${c.line}\n> ${c.lineText.trim() || "(empty line)"}\n\n${c.body.trim()}`);
+  }
+  return parts.join("\n\n");
+}
+
 export function buildPrompt(phase: AgentPhase, ctx: Ctx): string {
   const h = header(ctx);
   const dir = changeDir(ctx.change);
@@ -70,7 +119,7 @@ export function buildPrompt(phase: AgentPhase, ctx: Ctx): string {
 
   switch (phase) {
     case "explore":
-      return `${h}
+      return `${h}${relatedBlock(ctx.related)}
 ## Your job: exploration (before any proposal)
 A human reads your exploration and answers it before the proposal is written. Investigate; do not design in detail yet.
 Study the code, the existing specs, docs, tests and git history the request touches. Then write \`${dir}/exploration.md\`:
@@ -83,7 +132,7 @@ Keep it short and concrete. Return the same content in the JSON. Do not write pr
 ${NO_CODE.replace("only write the OpenSpec artifacts named above", "only write exploration.md")}`;
 
     case "propose":
-      return `${h}
+      return `${h}${relatedBlock(ctx.related)}
 ## Your job: proposal
 ${
         ctx.change.explore
@@ -148,7 +197,13 @@ While iterating, run only the locked acceptance tests and the tests nearest to t
 \`dotnet test --filter\`, \`vitest run <files>\`, \`pytest <files>\`), building once per attempt. Specloop runs the full
 suite itself, several times, right after you finish, so run it yourself at most once at the end. Fix the code, not the tests.
 Tick each task in tasks.md (\`- [x]\`) as you complete it.
-${state.feedback ? `\n## Feedback from the previous iteration (address all of it)\n${state.feedback}` : ""}`;
+${
+  state.feedback
+    ? state.reviewRound
+      ? `\n## The maintainer reviewed the code (round ${state.reviewRound}): address every comment\nComments point at lines of the current code (file:line, then the line as it was when commented). Change what they ask; keep the rest of the behaviour and the locked tests passing.\n\n${state.feedback}`
+      : `\n## Feedback from the previous iteration (address all of it)\n${state.feedback}`
+    : ""
+}`;
 
     case "review":
       return `${h}

@@ -3,15 +3,18 @@ import { createRoot } from "react-dom/client";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { createRootRoute, createRoute, createRouter, RouterProvider } from "@tanstack/react-router";
 import "./styles.css";
+import { initTheme } from "./theme";
 import { Shell } from "./components/Shell";
-import { Board } from "./pages/Board";
+import { Board, boardSearch } from "./pages/Board";
 import { ChangePage } from "./pages/ChangePage";
 import { Projects } from "./pages/Projects";
 import { Settings } from "./pages/Settings";
 
+initTheme();
+
 const rootRoute = createRootRoute({ component: Shell });
 const routes = [
-  createRoute({ getParentRoute: () => rootRoute, path: "/", component: Board }),
+  createRoute({ getParentRoute: () => rootRoute, path: "/", component: Board, validateSearch: boardSearch }),
   createRoute({ getParentRoute: () => rootRoute, path: "/projects", component: Projects }),
   createRoute({ getParentRoute: () => rootRoute, path: "/settings", component: Settings }),
 ];
