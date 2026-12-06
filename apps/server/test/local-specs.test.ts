@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -13,6 +13,7 @@ const { seedDemo, DEMO_PIPELINE: DEMO_GATED } = await import("../src/demo.js");
 const { ensureOpenSpec } = await import("../src/openspec.js");
 const { git } = await import("../src/shell.js");
 const { api } = await import("../src/api.js");
+const { DOCS_DIR } = await import("../src/paths.js");
 const DEMO_PIPELINE = { ...DEMO_GATED, loop: { ...DEMO_GATED.loop, proposalGate: false } };
 
 const ID = ["-c", "user.name=t", "-c", "user.email=t@localhost"];
@@ -68,5 +69,17 @@ describe("repositories that git-ignore openspec/", () => {
     // Archiving again is a no-op.
     const again = await app.request(`/api/changes/${change.id}/archive-spec`, { method: "POST" });
     expect(((await again.json()) as { archive: string }).archive).toBe(archive);
+
+    // Traceability reads the change's documents from the checkout's archive once its worktree and kept copy are gone.
+    expect((await engine.removeWorktree(change.id)).removed).toBe(true);
+    rmSync(join(DOCS_DIR, change.id), { recursive: true, force: true });
+    expect(existsSync(change.worktreePath)).toBe(false);
+    const trace = (await (await app.request(`/api/projects/${project.id}/trace/slugify`)).json()) as {
+      local: boolean;
+      requirements: { name: string; changes: { id: string; op: string }[] }[];
+    };
+    expect(trace.local).toBe(true);
+    expect(trace.requirements.map((r) => r.name)).toEqual(["URL-safe slugs", "Maximum length"]);
+    for (const r of trace.requirements) expect(r.changes.map((c) => [c.id, c.op])).toEqual([[change.id, "added"]]);
   }, 90_000);
 });

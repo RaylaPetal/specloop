@@ -1,17 +1,17 @@
 // The cost range a change is expected to land in, from earlier changes' phase costs.
 import { useQuery } from "@tanstack/react-query";
-import { PHASE_LABEL, type CostEstimate, type PipelineConfig } from "@specloop/shared";
+import { PHASE_LABEL, type ChangeType, type CostEstimate, type PipelineConfig } from "@specloop/shared";
 import { CircleDollarSign } from "lucide-react";
 import { api } from "../api";
 import { money } from "./ui";
 
 export const range = (e: CostEstimate) => (money(e.low) === money(e.high) ? `about ${money(e.high)}` : `${money(e.low)} to ${money(e.high)}`);
 
-/** Shown in the new-change form; follows the pipeline and the explore choice. */
-export function EstimateLine({ projectId, pipeline, explore }: { projectId: string; pipeline?: PipelineConfig; explore: boolean }) {
+/** Shown in the new-change form; follows the pipeline, the type and the explore choice. */
+export function EstimateLine({ projectId, pipeline, type, explore }: { projectId: string; pipeline?: PipelineConfig; type: ChangeType; explore: boolean }) {
   const { data, isLoading } = useQuery({
-    queryKey: ["estimate", projectId, pipeline, explore],
-    queryFn: () => api.estimate(projectId, pipeline, explore),
+    queryKey: ["estimate", projectId, pipeline, type, explore],
+    queryFn: () => api.estimate(projectId, pipeline, type, explore),
     enabled: !!pipeline,
     placeholderData: (prev) => prev,
   });

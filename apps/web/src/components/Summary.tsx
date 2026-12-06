@@ -1,5 +1,5 @@
 import { useQuery } from "@tanstack/react-query";
-import type { ChangeDetail, PhaseOutput } from "@specloop/shared";
+import { needsReview, type ChangeDetail, type PhaseOutput } from "@specloop/shared";
 import { CheckCircle2, FileCode2, FlaskConical, MessageSquareText, Scale } from "lucide-react";
 import { api } from "../api";
 import { cn, duration, money } from "./ui";
@@ -36,7 +36,7 @@ export function ChangeSummary({ detail, onOpenTab }: { detail: ChangeDetail; onO
   const added = files.reduce((n, f) => n + f.added, 0);
   const removed = files.reduce((n, f) => n + f.removed, 0);
   const minor = review?.issues.filter((i) => i.severity === "minor") ?? [];
-  const unsure = decisions.filter((d) => d.confidence < 0.6 && !d.override.trim()).length;
+  const unsure = decisions.filter(needsReview).length;
 
   return (
     <section className="mb-4 rounded-xl border border-rule bg-sheet px-5 py-4">

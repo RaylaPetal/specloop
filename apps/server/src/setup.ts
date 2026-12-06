@@ -14,7 +14,7 @@ const COMMIT_ID = ["-c", "user.name=Specloop", "-c", "user.email=specloop@localh
 export const SETUP_BRANCH = "specloop/setup";
 
 const STEPS: Pick<SetupStep, "id" | "label">[] = [
-  { id: "detect", label: "Detect stack, install and test commands" },
+  { id: "detect", label: "Detect stack, install, test, lint and typecheck commands" },
   { id: "tools", label: "Install AI tools (OpenSpec, CodeGraph, RTK, Context7)" },
   { id: "openspec", label: `Initialize OpenSpec on branch ${SETUP_BRANCH}` },
   { id: "pr", label: "Open the setup pull request" },
@@ -75,12 +75,17 @@ async function runSetup(store: Store, projectId: string, setup: ProjectSetup) {
       if (!p.setupCommand && d.setupCommand) patch.setupCommand = d.setupCommand;
       if (!p.testCommand && d.testCommand) patch.testCommand = d.testCommand;
       if (!p.junitPath && d.junitPath) patch.junitPath = d.junitPath;
+      if (!p.lintCommand && d.lintCommand) patch.lintCommand = d.lintCommand;
+      if (!p.typecheckCommand && d.typecheckCommand) patch.typecheckCommand = d.typecheckCommand;
       if (Object.keys(patch).length) store.updateProject(projectId, patch);
       const q = project();
       s.detail = [
         d.stack.length ? d.stack.join(", ") : "No known stack; agents will work it out",
         q.setupCommand ? `install: ${q.setupCommand}` : "",
         q.testCommand ? `tests: ${q.testCommand}` : "tests: chosen by the tests agent (no test project yet)",
+        q.lintCommand ? `lint: ${q.lintCommand}` : "",
+        q.typecheckCommand ? `typecheck: ${q.typecheckCommand}` : "",
+        q.lintCommand || q.typecheckCommand ? "" : "no lint/typecheck found",
       ].filter(Boolean).join("\n");
     });
 
@@ -173,6 +178,8 @@ function contextLines(p: Project, stack: string[]): string[] {
     stack.length ? `Stack: ${stack.join("; ")}` : "",
     p.setupCommand ? `Install dependencies: ${p.setupCommand}` : "",
     p.testCommand ? `Full test suite: ${p.testCommand}` : "",
+    p.lintCommand ? `Lint: ${p.lintCommand}` : "",
+    p.typecheckCommand ? `Typecheck: ${p.typecheckCommand}` : "",
     p.notes.trim() ? `Maintainer notes: ${p.notes.trim().replace(/\n/g, " ")}` : "",
   ].filter(Boolean);
 }

@@ -1,8 +1,8 @@
 import { useEffect, useState } from "react";
 import { Link, useNavigate, useSearch } from "@tanstack/react-router";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { PHASE_LABEL, type Change, type ChangeStatus, type PipelineConfig, type Project } from "@specloop/shared";
-import { ChevronDown, FilePen, Plus, Search, TerminalSquare, Wrench, X } from "lucide-react";
+import { CHANGE_TYPE_PRESETS, CHANGE_TYPES, PHASE_LABEL, type Change, type ChangeStatus, type ChangeType, type PipelineConfig, type Project } from "@specloop/shared";
+import { ChevronDown, FilePen, Github, Plus, Search, TerminalSquare, Wrench, X } from "lucide-react";
 import { api, useBoardStream } from "../api";
 import { PipelineEditor } from "../components/PipelineEditor";
 import { EstimateLine } from "../components/Estimate";
@@ -11,6 +11,7 @@ import { DemoButton } from "../components/Setup";
 import { Welcome } from "../components/Welcome";
 import { selectProject, useSelectedProject } from "../selectedProject";
 import { DeliveryPill } from "../components/Delivery";
+import { TypeBadge } from "../components/ChangeType";
 import { STATUS_META, StatusPill } from "../components/status";
 import { ago, Button, cn, Dialog, Empty, Field, Input, money, Select, Textarea } from "../components/ui";
 
@@ -55,6 +56,7 @@ function ChangeCard({ c, project }: { c: Change; project?: string }) {
       {project && <p className="text-[11px] text-ink-faint">{project}</p>}
       <div className="mt-2 flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-ink-soft">
         <StatusPill status={c.status} />
+        <TypeBadge type={c.type} />
         <DeliveryPill change={c} />
         {c.status !== "done" && (
           <span>
@@ -95,7 +97,11 @@ export function Board() {
   const all = search.project === "all";
   const project = all ? undefined : (projects.find((p) => p.id === search.project) ?? remembered);
   const [open, setOpen] = useState(false);
-  useNewChangeRequests(() => setOpen(true));
+  const [issuePicker, setIssuePicker] = useState(false);
+  useNewChangeRequests((o) => {
+    setIssuePicker(!!o.issue);
+    setOpen(true);
+  });
   const [archiveOpen, setArchiveOpen] = useState(false);
   const [shown, setShown] = useState(PAGE);
   const q = search.q ?? "";
@@ -132,7 +138,7 @@ export function Board() {
         </div>
         <div className="flex flex-wrap gap-2">
           <DemoButton />
-          <Button variant="primary" onClick={() => setOpen(true)} disabled={!project && !remembered} title="New change (N)">
+          <Button variant="primary" onClick={() => (setIssuePicker(false), setOpen(true))} disabled={!project && !remembered} title="New change (N)">
             <Plus size={16} /> New change
           </Button>
         </div>
@@ -221,13 +227,16 @@ export function Board() {
           )}
         </>
       )}
-      {(project ?? remembered) && <NewChangeDialog open={open} onClose={() => setOpen(false)} project={(project ?? remembered)!} />}
+      {(project ?? remembered) && <NewChangeDialog open={open} onClose={() => setOpen(false)} project={(project ?? remembered)!} issuePicker={issuePicker} />}
     </div>
   );
 }
 
-/** The new-change form. With `parent`, it starts a follow-up of that finished change. */
-export function NewChangeDialog({ open, onClose, project, parent }: { open: boolean; onClose: () => void; project: Project; parent?: Change }) {
+/**
+ * The new-change form. With `parent`, it starts a follow-up of that finished change. `issuePicker` opens it with the
+ * GitHub issue picker expanded.
+ */
+export function NewChangeDialog({ open, onClose, project, parent, issuePicker = false }: { open: boolean; onClose: () => void; project: Project; parent?: Change; issuePicker?: boolean }) {
   const qc = useQueryClient();
   const nav = useNavigate();
   const { data: settings } = useQuery({ queryKey: ["settings"], queryFn: api.settings });
@@ -238,11 +247,31 @@ export function NewChangeDialog({ open, onClose, project, parent }: { open: bool
   const [custom, setCustom] = useState<PipelineConfig | null>(() => (parent ? structuredClone(parent.pipeline) : null));
   const { data: leftovers = [] } = useQuery({ queryKey: ["leftover-issues", parent?.id], queryFn: () => api.leftoverIssues(parent!.id), enabled: !!parent && open });
   const [issues, setIssues] = useState<number[]>([]);
+  // The type isn't remembered: the form opens on Feature. Explore first is a Feature's option, and is remembered.
+  const [type, setType] = useState<ChangeType>("feature");
   const [explore, setExplore] = useState(() => localStorage.getItem("specloop.explore") === "1");
+  const explores = type === "spike" || (type === "feature" && explore);
   const base = project.pipeline ?? settings?.pipeline;
+  // The GitHub issue the change starts from (not for follow-ups).
+  const [linked, setLinked] = useState<{ number: number; url: string } | null>(null);
+  const [pickerOpen, setPickerOpen] = useState(issuePicker);
+  useEffect(() => {
+    if (open && issuePicker) setPickerOpen(true);
+  }, [open, issuePicker]);
 
   const create = useMutation({
-    mutationFn: () => api.createChange({ projectId: project.id, title, request, pipeline: custom ?? undefined, explore, parentId: parent?.id, issues }),
+    mutationFn: () =>
+      api.createChange({
+        projectId: project.id,
+        title,
+        request,
+        pipeline: custom ?? undefined,
+        type,
+        explore: explores,
+        parentId: parent?.id,
+        issues,
+        ...(linked && !parent ? { issueNumber: linked.number, issueUrl: linked.url } : {}),
+      }),
     onSuccess: (c) => {
       void qc.invalidateQueries({ queryKey: ["changes"] });
       onClose();
@@ -250,6 +279,9 @@ export function NewChangeDialog({ open, onClose, project, parent }: { open: bool
       setRequest("");
       setCustom(null);
       setIssues([]);
+      setType("feature");
+      setLinked(null);
+      setPickerOpen(false);
       void nav({ to: "/changes/$id", params: { id: c.id } });
     },
   });
@@ -272,8 +304,23 @@ export function NewChangeDialog({ open, onClose, project, parent }: { open: bool
               : "It hasn't shipped, so this change starts from its branch and includes its commits."}
           </p>
         )}
+        {!parent && (
+          <IssuePicker
+            projectId={project.id}
+            open={open && pickerOpen}
+            onToggle={() => setPickerOpen((v) => !v)}
+            linked={linked}
+            onUnlink={() => setLinked(null)}
+            onPick={(issue) => {
+              setTitle(issue.title);
+              setRequest(issue.request);
+              setLinked({ number: issue.number, url: issue.url });
+              setPickerOpen(false);
+            }}
+          />
+        )}
         <Field label="Title">
-          <Input value={title} onChange={(e) => setTitle(e.target.value)} placeholder="Add slugify utility" required autoFocus />
+          <Input value={title} onChange={(e) => setTitle(e.target.value)} placeholder="Add slugify utility" required autoFocus={!pickerOpen} />
         </Field>
         <Field label="What should be built" hint="Write it like an issue. Agents look up the details in the code themselves and log any judgement calls.">
           <Textarea rows={6} value={request} onChange={(e) => setRequest(e.target.value)} required placeholder={parent ? "What should this follow-up add or change?" : "Titles end up in URLs but nothing normalizes them. Add a slugify helper that…"} />
@@ -303,30 +350,35 @@ export function NewChangeDialog({ open, onClose, project, parent }: { open: bool
           </fieldset>
         )}
         <fieldset>
-          <legend className="mb-1.5 text-sm font-medium">Start with</legend>
+          <legend className="mb-1.5 text-sm font-medium">Type</legend>
           <div className="grid gap-2 sm:grid-cols-2">
-            {[
-              { value: false, title: "Proposal", hint: "The agent writes the proposal right away" },
-              { value: true, title: "Explore first", hint: "The agent investigates and suggests approaches; you answer before the proposal" },
-            ].map((o) => (
-              <label key={o.title} className={cn("flex cursor-pointer items-start gap-2.5 rounded-lg border px-3 py-2.5", explore === o.value ? "border-draft/60 bg-draft-soft/50" : "border-rule hover:border-rule-strong")}>
-                <input
-                  type="radio"
-                  name="start"
-                  className="mt-1 accent-draft"
-                  checked={explore === o.value}
-                  onChange={() => {
-                    setExplore(o.value);
-                    localStorage.setItem("specloop.explore", o.value ? "1" : "0");
-                  }}
-                />
+            {CHANGE_TYPES.map((t) => (
+              <label key={t} className={cn("flex cursor-pointer items-start gap-2.5 rounded-lg border px-3 py-2.5", type === t ? "border-draft/60 bg-draft-soft/50" : "border-rule hover:border-rule-strong")}>
+                <input type="radio" name="type" className="mt-1 accent-draft" checked={type === t} onChange={() => setType(t)} />
                 <span>
-                  <span className="block text-sm font-medium">{o.title}</span>
-                  <span className="block text-xs text-ink-faint">{o.hint}</span>
+                  <span className="block text-sm font-medium">{CHANGE_TYPE_PRESETS[t].label}</span>
+                  <span className="block text-xs text-ink-faint">{CHANGE_TYPE_PRESETS[t].hint}</span>
                 </span>
               </label>
             ))}
           </div>
+          {type === "feature" && (
+            <label className="mt-2 flex cursor-pointer items-start gap-2 text-sm">
+              <input
+                type="checkbox"
+                className="mt-1 accent-draft"
+                checked={explore}
+                onChange={(e) => {
+                  setExplore(e.target.checked);
+                  localStorage.setItem("specloop.explore", e.target.checked ? "1" : "0");
+                }}
+              />
+              <span>
+                <span className="block font-medium">Explore first</span>
+                <span className="block text-xs text-ink-faint">The agent investigates and suggests approaches; you answer before the proposal</span>
+              </span>
+            </label>
+          )}
         </fieldset>
         {base && (
           <div>
@@ -341,7 +393,7 @@ export function NewChangeDialog({ open, onClose, project, parent }: { open: bool
             )}
           </div>
         )}
-        <EstimateLine projectId={project.id} pipeline={custom ?? base} explore={explore} />
+        <EstimateLine projectId={project.id} pipeline={custom ?? base} type={type} explore={explores} />
         {create.error && <p className="text-sm text-fail">{create.error.message}</p>}
         <div className="flex justify-end gap-2 pt-1">
           <Button type="button" variant="quiet" onClick={onClose}>Cancel</Button>
@@ -349,5 +401,95 @@ export function NewChangeDialog({ open, onClose, project, parent }: { open: bool
         </div>
       </form>
     </Dialog>
+  );
+}
+
+/**
+ * "From a GitHub issue": the project's open issues (searchable), read with gh. Picking one fills the title and the
+ * request and links the change to it; "Issue #N" shows the link and removes it. When gh can't list issues, its
+ * message replaces the list and the form works as usual.
+ */
+function IssuePicker({
+  projectId,
+  open,
+  onToggle,
+  linked,
+  onUnlink,
+  onPick,
+}: {
+  projectId: string;
+  open: boolean;
+  onToggle: () => void;
+  linked: { number: number; url: string } | null;
+  onUnlink: () => void;
+  onPick: (issue: { number: number; title: string; url: string; request: string }) => void;
+}) {
+  const [q, setQ] = useState("");
+  const [query, setQuery] = useState("");
+  useEffect(() => {
+    const t = setTimeout(() => setQuery(q.trim()), 300);
+    return () => clearTimeout(t);
+  }, [q]);
+  const list = useQuery({ queryKey: ["issues", projectId, query], queryFn: () => api.issues(projectId, query), enabled: open, staleTime: 30_000 });
+  const pick = useMutation({ mutationFn: (n: number) => api.issue(projectId, n), onSuccess: onPick });
+  const issues = list.data?.issues ?? [];
+  return (
+    <div className="rounded-lg border border-rule bg-sheet px-3 py-2">
+      <div className="flex flex-wrap items-center gap-2">
+        <button type="button" className="flex items-center gap-1.5 text-sm font-medium" onClick={onToggle} aria-expanded={open}>
+          <ChevronDown size={15} className={cn("transition-transform", !open && "-rotate-90")} />
+          <Github size={14} aria-hidden /> From a GitHub issue
+        </button>
+        {linked && (
+          <span className="ml-auto inline-flex items-center gap-1 rounded-full border border-draft/40 bg-draft-soft px-2 py-0.5 text-xs">
+            <a href={linked.url} target="_blank" rel="noreferrer" className="hover:underline">Issue #{linked.number}</a>
+            <button type="button" onClick={onUnlink} className="text-ink-faint hover:text-fail" title="Don't link this issue" aria-label={`Remove issue #${linked.number}`}>
+              <X size={12} />
+            </button>
+          </span>
+        )}
+      </div>
+      {open && (
+        <div className="mt-2 space-y-2">
+          {list.data?.unavailable ? (
+            <p role="alert" className="text-sm text-ink-soft">{list.data.unavailable}</p>
+          ) : (
+            <>
+              <div className="relative">
+                <Search size={14} className="pointer-events-none absolute left-2.5 top-1/2 -translate-y-1/2 text-ink-faint" aria-hidden />
+                <Input type="search" value={q} onChange={(e) => setQ(e.target.value)} placeholder="Search open issues" aria-label="Search issues" className="py-1.5 pl-8" autoFocus />
+              </div>
+              {list.isLoading ? (
+                <p className="text-sm text-ink-faint">Loading issues…</p>
+              ) : list.error ? (
+                <p role="alert" className="text-sm text-fail">{list.error.message}</p>
+              ) : !issues.length ? (
+                <p className="text-sm text-ink-faint">{query ? "No open issues match." : "No open issues."}</p>
+              ) : (
+                <ul className="max-h-56 space-y-px overflow-y-auto">
+                  {issues.map((i) => (
+                    <li key={i.number}>
+                      <button
+                        type="button"
+                        className={cn("flex w-full items-baseline gap-2 rounded px-2 py-1 text-left text-sm hover:bg-rule/50", linked?.number === i.number && "bg-draft-soft")}
+                        onClick={() => pick.mutate(i.number)}
+                        disabled={pick.isPending}
+                      >
+                        <span className="shrink-0 font-mono text-xs text-ink-faint">#{i.number}</span>
+                        <span className="min-w-0 flex-1 truncate">{i.title}</span>
+                        {i.labels.map((l) => (
+                          <span key={l} className="shrink-0 rounded-full border border-rule px-1.5 text-[11px] text-ink-soft">{l}</span>
+                        ))}
+                      </button>
+                    </li>
+                  ))}
+                </ul>
+              )}
+              {pick.error && <p role="alert" className="text-sm text-fail">{pick.error.message}</p>}
+            </>
+          )}
+        </div>
+      )}
+    </div>
   );
 }

@@ -13,6 +13,7 @@ const { seedDemo, DEMO_PIPELINE: DEMO_GATED } = await import("../src/demo.js");
 const { git } = await import("../src/shell.js");
 const { api } = await import("../src/api.js");
 const { gateOf } = await import("@specloop/shared");
+import type { StreamMessage } from "@specloop/shared";
 const DEMO_PIPELINE = { ...DEMO_GATED, loop: { ...DEMO_GATED.loop, proposalGate: false } };
 const ID = ["-c", "user.name=t", "-c", "user.email=t@localhost"];
 
@@ -27,8 +28,19 @@ async function until(store: S, id: string, statuses: string[]) {
   return store.getChange(id)!;
 }
 
+/** Every waiting change the store emits must carry an open checkpoint; returns the ones that didn't. */
+function watchCheckpoints(store: S) {
+  const problems: string[] = [];
+  store.bus.on("message", (m: StreamMessage) => {
+    if (m.type === "change" && ["awaiting_approval", "needs_attention"].includes(m.change.status) && !m.change.checkpoint)
+      problems.push(`${m.change.status} without a checkpoint`);
+  });
+  return problems;
+}
+
 async function finished(name: string) {
   const store = new Store(openDb(":memory:"));
+  const problems = watchCheckpoints(store);
   const engine = new Engine(store);
   const app = api(store, engine);
   const project = await seedDemo(store, join(process.env.SPECLOOP_DATA!, name));
@@ -45,7 +57,7 @@ async function finished(name: string) {
   };
   const detail = async () => (await (await app.request(`/api/changes/${row.id}`)).json()) as { behind: { count: number; conflicts: string[] } | null };
   const reviews = () => store.listRuns(row.id).filter((r) => r.phase === "review").length;
-  return { store, engine, app, project, change, onMain, detail, reviews };
+  return { store, engine, app, project, change, onMain, detail, reviews, problems };
 }
 
 describe("behind the base branch", () => {
@@ -94,19 +106,21 @@ describe("sync with base", () => {
   }, 90_000);
 
   it("stops at the sync checkpoint for a manual resolution, then verifies once the merge is committed", async () => {
-    const { store, engine, app, change, onMain } = await finished("manual");
+    const { store, engine, app, change, onMain, problems } = await finished("manual");
     await onMain("src/slugify.js", "export const slugify = () => 'main';\n");
     await engine.syncWithBase(change.id, "manual");
     const waiting = store.getChange(change.id)!;
     expect(waiting.status).toBe("awaiting_approval");
     expect(waiting.syncConflicts).toEqual(["src/slugify.js"]);
     expect(gateOf(waiting)).toBe("sync");
+    expect(waiting.checkpoint).toMatchObject({ kind: "sync", answeredAt: null });
     expect(readFileSync(join(change.worktreePath, "src/slugify.js"), "utf8")).toContain("<<<<<<<");
 
     // Continue before committing: refused with the reason.
     let res = await app.request(`/api/changes/${change.id}/approve`, { method: "POST" });
     expect(res.status).toBe(409);
     expect(((await res.json()) as { error: string }).error).toMatch(/isn't committed/);
+    expect(store.getChange(change.id)!.checkpoint).toMatchObject({ id: waiting.checkpoint!.id, answeredAt: null });
 
     // Keep the change's version (the tests are for it), commit the merge, continue.
     await git(change.worktreePath, ["checkout", "--ours", "src/slugify.js"]);
@@ -117,6 +131,9 @@ describe("sync with base", () => {
     const done = await until(store, change.id, ["done", "failed", "needs_attention"]);
     expect(done.status).toBe("done");
     expect(done.syncConflicts).toEqual([]);
+    expect(store.listCheckpoints(change.id).map((k) => [k.kind, k.answer])).toEqual([["sync", "resolved"]]);
+    expect(done.checkpoint).toBeNull();
+    expect(problems).toEqual([]);
   }, 120_000);
 
   it("won't hand conflicts in locked acceptance tests to the agent", async () => {

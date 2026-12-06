@@ -1,6 +1,6 @@
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { Archive, CheckCheck, ExternalLink, GitMerge, GitPullRequestArrow, Loader2, PackageCheck, Undo2, Upload } from "lucide-react";
-import type { Change, Delivery } from "@specloop/shared";
+import { CHANGE_TYPE_PRESETS, type Change, type Delivery } from "@specloop/shared";
 import { api } from "../api";
 import { ago, Button, cn } from "./ui";
 
@@ -16,9 +16,9 @@ function usePut(id: string) {
 
 export const DELIVERY_LABEL: Record<Delivery, string> = { none: "Not delivered", pr: "PR open", applied: "Applied", shipped: "Shipped" };
 
-/** Small delivery badge for board cards. */
-export function DeliveryPill({ change }: { change: Pick<Change, "status" | "delivery"> & { prState?: Change["prState"] } }) {
-  if (change.status !== "done") return null;
+/** Small delivery badge for board cards. Nothing for a type with nothing to deliver (a spike). */
+export function DeliveryPill({ change }: { change: Pick<Change, "status" | "delivery"> & { prState?: Change["prState"]; type?: Change["type"] } }) {
+  if (change.status !== "done" || (change.type && !CHANGE_TYPE_PRESETS[change.type]?.delivers)) return null;
   const d = change.delivery;
   const closed = d === "none" && change.prState === "closed";
   return (

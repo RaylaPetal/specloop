@@ -1,5 +1,7 @@
 import { createHash } from "node:crypto";
-import type { TestCaseResult } from "@specloop/shared";
+import { readdir, readFile, stat } from "node:fs/promises";
+import { join } from "node:path";
+import { matchesTestName, type TestCaseResult } from "@specloop/shared";
 
 const decode = (s: string) =>
   s
@@ -55,6 +57,18 @@ export function parseTrx(xml: string): TestCaseResult[] {
 /** Parses a JUnit or TRX report, whichever it is. */
 export function parseTestReport(xml: string): TestCaseResult[] {
   return /<UnitTestResult\b/.test(xml) ? parseTrx(xml) : parseJUnit(xml);
+}
+
+/** A report file, or every .xml/.trx report in a folder (one per test project). */
+export async function readReports(path: string): Promise<TestCaseResult[]> {
+  if (!(await stat(path)).isDirectory()) return parseTestReport(await readFile(path, "utf8"));
+  const files = (await readdir(path, { recursive: true })).filter((f) => /\.(xml|trx)$/i.test(f)).sort();
+  return (await Promise.all(files.map(async (f) => parseTestReport(await readFile(join(path, f), "utf8"))))).flat();
+}
+
+/** The report entries of one test, by the name its label gives (see matchesTestName). */
+export function resultsFor(results: TestCaseResult[], name: string): TestCaseResult[] {
+  return results.filter((r) => matchesTestName(r.name, name));
 }
 
 /** Stable fingerprint of a failure, used for stall detection. */

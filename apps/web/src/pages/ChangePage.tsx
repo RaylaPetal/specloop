@@ -1,8 +1,8 @@
 import { useEffect, useState } from "react";
 import { Link, useNavigate } from "@tanstack/react-router";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { changePhases, gateOf, PHASE_LABEL, PIPELINE, type Change, type ChangeLink, type Phase } from "@specloop/shared";
-import { ArrowLeft, Check, CornerDownRight, GitBranchPlus, Pause, Play, RotateCcw, Trash2, X } from "lucide-react";
+import { CHANGE_TYPE_PRESETS, changePhases, gateOf, needsReview, PHASE_LABEL, PIPELINE, type Change, type ChangeLink, type Phase } from "@specloop/shared";
+import { ArrowLeft, Check, CornerDownRight, GitBranchPlus, Github, Pause, Play, RotateCcw, Trash2, X } from "lucide-react";
 import { api, useChangeStream } from "../api";
 import { Checkpoint } from "../components/Checkpoint";
 import { DeliveryBanner } from "../components/Delivery";
@@ -13,6 +13,7 @@ import { EventFeed } from "../components/EventFeed";
 import { OpenButton } from "../components/OpenButton";
 import { PipelineStrip } from "../components/PipelineStrip";
 import { StatusPill } from "../components/status";
+import { TypeBadge } from "../components/ChangeType";
 import { DeliveryPill } from "../components/Delivery";
 import { NewChangeDialog } from "./Board";
 import { usePaletteActions } from "../components/Keys";
@@ -20,14 +21,19 @@ import { TestMatrix } from "../components/TestMatrix";
 import { Button, cn, Dialog, duration, money, Select, Textarea, tokens } from "../components/ui";
 
 const TABS = ["Activity", "Spec", "Tests", "Code changes", "Decisions"] as const;
-type Tab = (typeof TABS)[number];
+export type Tab = (typeof TABS)[number];
 
-export function ChangePage({ id }: { id: string }) {
+/** `?tab=` opens the change page on a given tab (the inbox opens decisions on Decisions). */
+export function changeSearch(s: Record<string, unknown>): { tab?: Tab } {
+  return { tab: (TABS as readonly unknown[]).includes(s.tab) ? (s.tab as Tab) : undefined };
+}
+
+export function ChangePage({ id, initialTab }: { id: string; initialTab?: Tab }) {
   const qc = useQueryClient();
   const nav = useNavigate();
   const events = useChangeStream(id);
   const { data, error } = useQuery({ queryKey: ["change", id], queryFn: () => api.change(id) });
-  const [tab, setTab] = useState<Tab>("Activity");
+  const [tab, setTab] = useState<Tab>(initialTab ?? "Activity");
   const [retryOpen, setRetryOpen] = useState(false);
   const [delOpen, setDelOpen] = useState(false);
   const [followOpen, setFollowOpen] = useState(false);
@@ -44,10 +50,16 @@ export function ChangePage({ id }: { id: string }) {
     mutationFn: (a: "pause" | "resume" | "cancel" | "approve") => api.action(id, a),
     onSettled: () => qc.invalidateQueries({ queryKey: ["change", id] }),
   });
+  const continueAsFeature = useMutation({
+    mutationFn: () => api.continueAsFeature(id, ""),
+    onSettled: () => qc.invalidateQueries({ queryKey: ["change", id] }),
+  });
 
   // What the command palette offers for this change right now.
   const st = data?.change.status;
   const g = data ? gateOf(data.change) : null;
+  // A spike has nothing to deliver: no follow-ups, PR, apply or sync. Done, it can go on as a feature.
+  const delivers = data ? CHANGE_TYPE_PRESETS[data.change.type].delivers : true;
   usePaletteActions(
     !data
       ? []
@@ -57,7 +69,8 @@ export function ChangePage({ id }: { id: string }) {
           ...(g === "sync" ? [{ id: "approve", label: "Resolved, continue the sync", run: () => act.mutate("approve") }] : []),
           ...(running ? [{ id: "pause", label: "Pause", run: () => act.mutate("pause") }, { id: "cancel", label: "Stop", run: () => act.mutate("cancel") }] : []),
           ...(st && ["paused", "needs_attention", "failed", "cancelled"].includes(st) ? [{ id: "resume", label: "Resume", run: () => act.mutate("resume") }] : []),
-          ...(st === "done" ? [{ id: "follow", label: "Follow up on this change", run: () => setFollowOpen(true) }] : []),
+          ...(st === "done" && delivers ? [{ id: "follow", label: "Follow up on this change", run: () => setFollowOpen(true) }] : []),
+          ...(st === "done" && !delivers ? [{ id: "continue", label: "Continue as feature", run: () => continueAsFeature.mutate() }] : []),
           ...(!running ? [{ id: "rerun", label: "Rerun from…", run: () => setRetryOpen(true) }] : []),
           ...(["Activity", "Spec", "Tests", "Code changes", "Decisions"] as const).map((t) => ({ id: `tab:${t}`, label: `Show ${t}`, run: () => setTab(t) })),
         ],
@@ -74,7 +87,7 @@ export function ChangePage({ id }: { id: string }) {
     );
   if (!data) return null;
   const { change, project, runs, testRuns, decisions } = data;
-  const lowConf = decisions.filter((d) => d.confidence < 0.6 && !d.override).length;
+  const lowConf = decisions.filter(needsReview).length;
   const end = running ? now : change.updatedAt;
   const s = change.status;
   const gate = gateOf(change);
@@ -90,9 +103,18 @@ export function ChangePage({ id }: { id: string }) {
           <div className="flex flex-wrap items-center gap-3">
             <h1 className="text-2xl font-bold tracking-tight">{change.title}</h1>
             <StatusPill status={s} />
+            <TypeBadge type={change.type} />
           </div>
           <p className="mt-1 text-sm text-ink-soft">
             {project.name}, branch <code className="font-mono text-[13px]">{change.branch || "…"}</code>
+            {change.issueNumber != null && (
+              <>
+                {", "}
+                <a href={change.issueUrl || undefined} target="_blank" rel="noreferrer" className="inline-flex items-center gap-1 text-draft hover:underline" title="The GitHub issue this change started from">
+                  <Github size={13} aria-hidden /> Issue #{change.issueNumber}
+                </a>
+              </>
+            )}
           </p>
           <ChangeLinks parent={data.parent} followUps={data.followUps} />
         </div>
@@ -112,7 +134,7 @@ export function ChangePage({ id }: { id: string }) {
               <Play size={15} /> Resume
             </Button>
           )}
-          {s === "done" && (
+          {s === "done" && delivers && (
             <Button onClick={() => setFollowOpen(true)} title="Start a new change that builds on this one">
               <GitBranchPlus size={15} /> Follow up
             </Button>
@@ -142,9 +164,9 @@ export function ChangePage({ id }: { id: string }) {
           {gate === "tasks" && <p className="mt-1 opacity-80">Read the Spec tab, override any decision you disagree with, then approve.</p>}
         </div>
       )}
-      {s === "done" && <DeliveryBanner change={change} base={project.baseBranch} unpushed={data.unpushed} />}
-      <SyncBanner detail={data} />
-      {s === "done" && <ChangeSummary detail={data} onOpenTab={setTab} />}
+      {s === "done" && delivers && <DeliveryBanner change={change} base={project.baseBranch} unpushed={data.unpushed} />}
+      {delivers && <SyncBanner detail={data} />}
+      {s === "done" && delivers && <ChangeSummary detail={data} onOpenTab={setTab} />}
 
       {/* Stays in view while the page scrolls. */}
       <section className="sticky top-0 z-20 -mx-4 mb-4 flex items-center gap-6 border-y border-rule bg-sheet/95 px-4 backdrop-blur sm:-mx-8 sm:px-8">
@@ -180,7 +202,7 @@ export function ChangePage({ id }: { id: string }) {
         <div className={cn("min-h-0 flex-1", tab === "Activity" ? "flex flex-col" : "overflow-y-auto p-5")}>
           {tab === "Activity" && <div className="h-[60vh] min-h-0 flex-1"><EventFeed events={events} runs={runs} /></div>}
           {tab === "Spec" && <SpecDocs changeId={id} />}
-          {tab === "Tests" && <TestMatrix runs={testRuns} lockedFiles={data.lockedFiles} />}
+          {tab === "Tests" && <TestMatrix runs={testRuns} lockedFiles={data.lockedFiles} testLabels={data.testLabels} phaseRuns={runs} change={change} />}
           {tab === "Code changes" && <DiffView changeId={id} runs={runs} change={data.change} />}
           {tab === "Decisions" && <Decisions decisions={decisions} changeId={id} />}
         </div>
@@ -252,6 +274,12 @@ function ChangeLinks({ parent, followUps }: { parent: ChangeLink | null; followU
   );
 }
 
+/** The steps a rerun can start from: the ones the change runs, plus Explore for a type that offers it as an option. */
+function rerunPhases(change: Change): Phase[] {
+  const phases = changePhases(change);
+  return CHANGE_TYPE_PRESETS[change.type].explore === "option" && !phases.includes("explore") ? ["explore", ...phases] : phases;
+}
+
 function RetryDialog({ open, onClose, id, current, change }: { open: boolean; onClose: () => void; id: string; current: Phase; change: Change }) {
   const qc = useQueryClient();
   const [phase, setPhase] = useState<Phase>(current);
@@ -264,7 +292,7 @@ function RetryDialog({ open, onClose, id, current, change }: { open: boolean; on
   return (
     <Dialog open={open} onClose={onClose} title="Rerun from a step">
       <Select value={phase} onChange={(e) => setPhase(e.target.value as Phase)}>
-        {changePhases(change).map((p) => (
+        {rerunPhases(change).map((p) => (
           <option key={p} value={p}>{PHASE_LABEL[p]}</option>
         ))}
       </Select>

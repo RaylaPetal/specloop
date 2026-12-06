@@ -6,15 +6,23 @@ import type {
   AgentEvent,
   Change,
   ChangeDetail,
+  ChangeType,
   Phase,
   PipelineConfig,
   Project,
   ReviewComment,
   LeftoverIssue,
   Capability,
+  CapabilityTrace,
   CostEstimate,
+  Decision,
+  Inbox,
+  Insights,
+  IssueSummary,
+  InsightsFilters,
   StreamMessage,
   ModelCatalog,
+  ProjectSpecs,
   ToolId,
   ToolStatus,
 } from "@specloop/shared";
@@ -40,6 +48,11 @@ export interface WorktreeUsage {
 }
 
 export type ProjectInput = Omit<Project, "id" | "createdAt" | "setup">;
+/** When a change's pull request comments were last read, and why that failed if it did. */
+export interface GithubStatus {
+  checkedAt: number | null;
+  problem: string;
+}
 export interface Settings {
   pipeline: PipelineConfig;
   editor: string;
@@ -61,13 +74,30 @@ export const api = {
   changes: () => req<Change[]>("GET", "/changes"),
   limits: () => req<Limits>("GET", "/settings/limits"),
   saveLimits: (l: Partial<Record<LimitKey, number>>) => req<Limits>("PUT", "/settings/limits", l),
-  estimate: (projectId: string, pipeline: PipelineConfig | undefined, explore: boolean) =>
-    req<{ estimate: CostEstimate | null }>("GET", `/projects/${projectId}/estimate?${new URLSearchParams({ ...(pipeline ? { pipeline: JSON.stringify(pipeline) } : {}), explore: explore ? "1" : "0" })}`),
+  estimate: (projectId: string, pipeline: PipelineConfig | undefined, type: ChangeType, explore: boolean) =>
+    req<{ estimate: CostEstimate | null }>("GET", `/projects/${projectId}/estimate?${new URLSearchParams({ ...(pipeline ? { pipeline: JSON.stringify(pipeline) } : {}), type, explore: explore ? "1" : "0" })}`),
   specs: (projectId: string) => req<{ local: boolean; capabilities: Capability[] }>("GET", `/projects/${projectId}/specs`),
-  spec: (projectId: string, path: string) => req<{ path: string; text: string }>("GET", `/projects/${projectId}/specs/${path.split("/").map(encodeURIComponent).join("/")}`),
+  allSpecs: () => req<ProjectSpecs[]>("GET", "/specs"),
+  trace: (projectId: string, path: string) => req<CapabilityTrace>("GET", `/projects/${projectId}/trace/${path.split("/").map(encodeURIComponent).join("/")}`),
   leftoverIssues: (id: string) => req<LeftoverIssue[]>("GET", `/changes/${id}/leftover-issues`),
-  createChange: (c: { projectId: string; title: string; request: string; pipeline?: PipelineConfig; explore?: boolean; parentId?: string; issues?: number[] }) =>
-    req<Change>("POST", "/changes", c),
+  createChange: (c: {
+    projectId: string;
+    title: string;
+    request: string;
+    pipeline?: PipelineConfig;
+    type?: ChangeType;
+    explore?: boolean;
+    parentId?: string;
+    /** Indices of the parent's leftover review issues. */
+    issues?: number[];
+    /** The GitHub issue the change starts from. */
+    issueNumber?: number;
+    issueUrl?: string;
+  }) => req<Change>("POST", "/changes", c),
+  /** Open GitHub issues of the project; `unavailable` says why gh can't list them. */
+  issues: (projectId: string, q = "") =>
+    req<{ issues: IssueSummary[]; unavailable: string }>("GET", `/projects/${projectId}/issues${q.trim() ? `?${new URLSearchParams({ q: q.trim() })}` : ""}`),
+  issue: (projectId: string, n: number) => req<{ number: number; title: string; url: string; request: string }>("GET", `/projects/${projectId}/issues/${n}`),
   change: (id: string) => req<ChangeDetail>("GET", `/changes/${id}`),
   docs: (id: string) => req<Record<string, string>>("GET", `/changes/${id}/docs`),
   diff: (id: string, o: { run?: string; file?: string } = {}) =>
@@ -75,6 +105,7 @@ export const api = {
   files: (id: string) => req<ChangedFile[]>("GET", `/changes/${id}/files`),
   action: (id: string, action: "pause" | "resume" | "cancel" | "approve", body?: unknown) =>
     req<Change>("POST", `/changes/${id}/${action}`, body ?? {}),
+  continueAsFeature: (id: string, notes: string) => req<Change>("POST", `/changes/${id}/continue`, { notes }),
   requestChanges: (id: string, feedback: string) => req<Change>("POST", `/changes/${id}/request-changes`, { feedback }),
   saveDoc: (id: string, file: string, content: string) => req("PUT", `/changes/${id}/docs`, { file, content }),
   retry: (id: string, phase: Phase, instruction = "") => req<Change>("POST", `/changes/${id}/retry`, { phase, instruction }),
@@ -89,10 +120,18 @@ export const api = {
   addComment: (id: string, c: { file: string; line: number; lineText: string; body: string }) => req<ReviewComment>("POST", `/changes/${id}/comments`, c),
   editComment: (id: string, cid: string, body: string) => req<ReviewComment>("PATCH", `/changes/${id}/comments/${cid}`, { body }),
   deleteComment: (id: string, cid: string) => req<{ ok: true }>("DELETE", `/changes/${id}/comments/${cid}`),
+  selectComment: (id: string, cid: string, selected: boolean) => req<ReviewComment>("PATCH", `/changes/${id}/comments/${cid}`, { selected }),
+  dismissComment: (id: string, cid: string) => req<ReviewComment>("PATCH", `/changes/${id}/comments/${cid}`, { dismissed: true }),
+  githubStatus: (id: string) => req<GithubStatus>("GET", `/changes/${id}/comments/github-status`),
+  refreshGithubComments: (id: string) => req<GithubStatus & { comments: ReviewComment[] }>("POST", `/changes/${id}/github-comments/refresh`),
   sendReview: (id: string, note: string) => req<Change>("POST", `/changes/${id}/review`, { note }),
   openPr: (id: string) => req<{ url: string; created: boolean; change: Change }>("POST", `/changes/${id}/pr`),
   deleteChange: (id: string, deleteBranch: boolean) => req("DELETE", `/changes/${id}?deleteBranch=${deleteBranch ? 1 : 0}`),
   override: (id: string, text: string) => req("POST", `/decisions/${id}/override`, { text }),
+  markReviewed: (id: string) => req<Decision>("POST", `/decisions/${id}/reviewed`),
+  inbox: (projectId?: string) => req<Inbox>("GET", `/inbox${projectId ? `?${new URLSearchParams({ projectId })}` : ""}`),
+  insights: (f: InsightsFilters) =>
+    req<Insights>("GET", `/insights?${new URLSearchParams({ project: f.projectId, type: f.type, period: f.period })}`),
   open: (body: { changeId?: string; projectId?: string; file?: string }) => req("POST", "/open", body),
 };
 

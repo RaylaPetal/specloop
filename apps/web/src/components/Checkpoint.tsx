@@ -1,7 +1,7 @@
 import { useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { marked } from "marked";
-import { gateOf, type ChangeDetail, type PhaseOutput } from "@specloop/shared";
+import { CHANGE_TYPE_PRESETS, gateOf, needsReview, type ChangeDetail, type PhaseOutput } from "@specloop/shared";
 import { ArrowRight, Check, Compass, FileText, Loader2, MessageSquareText, Pencil } from "lucide-react";
 import { api } from "../api";
 import { SyncCheckpoint } from "./Sync";
@@ -24,10 +24,14 @@ function section(md: string, heading: RegExp) {
 
 const md = (s: string) => marked.parse(s, { async: false }) as string;
 
-/** The human checkpoints after the exploration and the proposal, shown above the pipeline. */
+/**
+ * The human checkpoints after the exploration and the proposal, shown above the pipeline. A finished spike shows its
+ * exploration too, to be continued as a feature.
+ */
 export function Checkpoint({ detail, onOpenTab }: { detail: ChangeDetail; onOpenTab: (tab: "Spec" | "Decisions") => void }) {
   const gate = gateOf(detail.change);
-  if (gate === "exploration") return <ExplorationReview detail={detail} onOpenTab={onOpenTab} />;
+  const spikeDone = detail.change.status === "done" && !CHANGE_TYPE_PRESETS[detail.change.type].delivers;
+  if (gate === "exploration" || spikeDone) return <ExplorationReview detail={detail} onOpenTab={onOpenTab} spike={spikeDone} />;
   if (gate === "proposal") return <ProposalReview detail={detail} onOpenTab={onOpenTab} />;
   if (gate === "sync") return <SyncCheckpoint detail={detail} card={(o) => <Card {...o} />} />;
   return null;
@@ -54,12 +58,13 @@ function useRefresh(id: string) {
     void qc.invalidateQueries({ queryKey: ["change", id] });
     void qc.invalidateQueries({ queryKey: ["docs", id] });
     void qc.invalidateQueries({ queryKey: ["changes"] });
+    void qc.invalidateQueries({ queryKey: ["inbox"] });
   };
 }
 
 function JudgementCalls({ detail, onOpenTab }: { detail: ChangeDetail; onOpenTab: (tab: "Decisions") => void }) {
   const open = detail.decisions.filter((d) => !d.override.trim());
-  const shaky = open.filter((d) => d.confidence < 0.6).length;
+  const shaky = open.filter(needsReview).length;
   if (!open.length) return null;
   return (
     <button onClick={() => onOpenTab("Decisions")} className="text-sm text-ink-soft underline-offset-2 hover:text-ink hover:underline">
@@ -222,15 +227,19 @@ function Brief({ title, html }: { title: string; html: string }) {
 
 // ---------------------------------------------------------------- exploration
 
-function ExplorationReview({ detail, onOpenTab }: { detail: ChangeDetail; onOpenTab: (tab: "Spec" | "Decisions") => void }) {
+function ExplorationReview({ detail, onOpenTab, spike = false }: { detail: ChangeDetail; onOpenTab: (tab: "Spec" | "Decisions") => void; spike?: boolean }) {
   const id = detail.change.id;
   const refresh = useRefresh(id);
   const out = lastOutput(detail, "explore");
   const [notes, setNotes] = useState("");
-  const go = useMutation({ mutationFn: () => api.action(id, "approve", { notes }), onSuccess: refresh });
+  const go = useMutation({ mutationFn: () => (spike ? api.continueAsFeature(id, notes) : api.action(id, "approve", { notes })), onSuccess: refresh });
 
   return (
-    <Card icon={<Compass size={16} />} kicker="Exploration" title="Here is what the agent found. Steer it before it writes the proposal.">
+    <Card
+      icon={<Compass size={16} />}
+      kicker={spike ? "Spike finished" : "Exploration"}
+      title={spike ? "Here is what the spike found. Continue it as a feature to build it." : "Here is what the agent found. Steer it before it writes the proposal."}
+    >
       <div className="space-y-4">
         {out?.summary && <p className="max-w-[72ch] text-[17px] leading-relaxed">{out.summary}</p>}
         {!!out?.approaches.length && (
@@ -269,7 +278,7 @@ function ExplorationReview({ detail, onOpenTab }: { detail: ChangeDetail; onOpen
       {go.error && <p className="mt-3 text-sm text-fail">{go.error.message}</p>}
       <footer className="mt-4 flex flex-wrap items-center gap-2 border-t border-rule pt-4">
         <Button variant="primary" onClick={() => go.mutate()} disabled={go.isPending}>
-          {go.isPending ? <Loader2 size={15} className="animate-spin" /> : <ArrowRight size={15} />} Continue to proposal
+          {go.isPending ? <Loader2 size={15} className="animate-spin" /> : <ArrowRight size={15} />} {spike ? "Continue as feature" : "Continue to proposal"}
         </Button>
         <span className="ml-auto flex items-center gap-4">
           <JudgementCalls detail={detail} onOpenTab={onOpenTab} />

@@ -1,4 +1,4 @@
-import { TOOL_IDS, type ToolId, type ToolStatus } from "@specloop/shared";
+import { presetOf, TOOL_IDS, type AgentPhase, type ChangeType, type ToolId, type ToolStatus } from "@specloop/shared";
 import { homedir } from "node:os";
 import { exec } from "./shell.js";
 
@@ -123,11 +123,14 @@ export interface SessionTools {
   instructions: string;
 }
 
-/** Tools for one agent session working in `cwd`. Only installed tools are wired in. */
 /** Phases that may need library docs; the others skip Context7 so its tool schemas aren't resent every turn. */
-const DOCS_PHASES = new Set(["design", "tests", "implement"]);
+export const DOCS_PHASES = new Set<string>(["design", "tests", "implement"]);
 
-export async function sessionTools(cwd: string, phase?: string): Promise<SessionTools> {
+/** Whether a step of this change type gets library docs: the docs phases, plus the ones its type adds. */
+export const wantsDocs = (type: ChangeType, phase: AgentPhase) => DOCS_PHASES.has(phase) || presetOf(type).docsPhases.includes(phase);
+
+/** Tools for one agent session working in `cwd`. Only installed tools are wired in. `docs` overrides the phase rule. */
+export async function sessionTools(cwd: string, phase?: string, docs?: boolean): Promise<SessionTools> {
   const installed = new Set((await toolStatus()).filter((t) => t.installed).map((t) => t.id));
   const mcpServers: SessionTools["mcpServers"] = {};
   const notes: string[] = [];
@@ -137,7 +140,7 @@ export async function sessionTools(cwd: string, phase?: string): Promise<Session
       "- `codegraph` MCP server: this repo is pre-indexed. Prefer its tools (explore, node, callers, impact) over repeated grep/read to find code and understand call paths.",
     );
   }
-  if (installed.has("context7") && (!phase || DOCS_PHASES.has(phase))) {
+  if (installed.has("context7") && (docs ?? (!phase || DOCS_PHASES.has(phase)))) {
     mcpServers.context7 = { command: "context7-mcp", args: [] };
     notes.push("- `context7` MCP server: fetch current docs for any library or framework API you are not certain about, instead of guessing.");
   }

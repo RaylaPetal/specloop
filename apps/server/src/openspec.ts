@@ -1,7 +1,9 @@
 import { existsSync } from "node:fs";
 import { cp, mkdir, readdir, readFile, rm, writeFile } from "node:fs/promises";
-import { dirname, join } from "node:path";
-import { exec, sh } from "./shell.js";
+import { dirname, join, relative, sep } from "node:path";
+import type { Change, Project } from "@specloop/shared";
+import { DOCS_DIR } from "./paths.js";
+import { exec, git, sh } from "./shell.js";
 
 /** Agents OpenSpec writes skills/commands for. */
 const OPENSPEC_TOOLS = "claude,codex";
@@ -25,6 +27,18 @@ export async function ensureOpenSpec(cwd: string): Promise<boolean> {
 export async function ensureChange(cwd: string, slug: string) {
   if (existsSync(join(cwd, openspecChangeDir(slug)))) return;
   await exec("openspec", ["new", "change", slug], { cwd, timeoutMs: T });
+}
+
+/**
+ * Marks the change as changing no spec-level behaviour (`skip_specs: true` in its `.openspec.yaml`), or unmarks it.
+ * OpenSpec then validates it without delta specs and archives it without touching openspec/specs.
+ */
+export async function setSkipSpecs(cwd: string, slug: string, on: boolean) {
+  const file = join(cwd, openspecChangeDir(slug), ".openspec.yaml");
+  const yaml = existsSync(file) ? await readFile(file, "utf8") : "";
+  const without = yaml.replace(/^skip_specs:.*\n?/gm, "");
+  const next = on ? `${without.trimEnd()}${without.trim() ? "\n" : ""}skip_specs: true\n` : without;
+  if (next !== yaml) await writeFile(file, next);
 }
 
 /** OpenSpec's own authoring instructions for one artifact (format, sections, where to write). */
@@ -93,6 +107,63 @@ export async function changeDocsDir(cwd: string, slug: string): Promise<string |
   if (!existsSync(archive)) return null;
   const hit = (await readdir(archive)).filter((d) => d.endsWith(`-${slug}`)).sort().pop();
   return hit ? join(archive, hit) : null;
+}
+
+/** Where a change's OpenSpec documents can be read: a folder on disk, or a folder of a git ref. */
+export type DocsSource = { kind: "dir"; dir: string } | { kind: "git"; repo: string; ref: string; dir: string };
+
+/**
+ * Finds a change's documents, in this order: its worktree (active or archived folder); the copy kept in data/docs
+ * when its worktree was removed; for local specs, the maintainer's checkout (active, else archived); otherwise its
+ * branch through git (archived folder, else active). `dirsOnly` stops before git, for routes that read files.
+ */
+export async function changeDocsSource(
+  change: Pick<Change, "id" | "slug" | "worktreePath" | "specsLocal" | "specArchive" | "branch">,
+  project: Pick<Project, "repoPath"> | undefined,
+  dirsOnly = false,
+): Promise<DocsSource | null> {
+  if (change.worktreePath && existsSync(change.worktreePath)) {
+    const dir = await changeDocsDir(change.worktreePath, change.slug);
+    if (dir) return { kind: "dir", dir };
+  }
+  const kept = join(DOCS_DIR, change.id);
+  if (existsSync(kept)) return { kind: "dir", dir: kept };
+  if (!project || !existsSync(project.repoPath)) return null;
+  if (change.specsLocal) {
+    const named = change.specArchive && join(project.repoPath, "openspec", "changes", "archive", change.specArchive);
+    if (named && existsSync(named)) return { kind: "dir", dir: named };
+    const dir = await changeDocsDir(project.repoPath, change.slug);
+    return dir ? { kind: "dir", dir } : null;
+  }
+  if (dirsOnly || !change.branch) return null;
+  const ref = await git(project.repoPath, ["rev-parse", "--verify", "--quiet", `refs/heads/${change.branch}`]).catch(() => "");
+  if (!ref) return null;
+  const listed = await git(project.repoPath, ["ls-tree", "-d", "--name-only", ref, "--", "openspec/changes/", "openspec/changes/archive/"]).catch(() => "");
+  const dirs = listed.split("\n").filter(Boolean);
+  const archived = dirs.filter((d) => d.startsWith("openspec/changes/archive/") && (change.specArchive ? d.endsWith(`/${change.specArchive}`) : d.endsWith(`-${change.slug}`)));
+  const dir = archived.sort().pop() ?? dirs.find((d) => d === openspecChangeDir(change.slug));
+  return dir ? { kind: "git", repo: project.repoPath, ref, dir } : null;
+}
+
+/** Text of a change's delta specs (`specs/<capability>/spec.md`), by capability path. */
+export async function readDeltas(source: DocsSource): Promise<Record<string, string>> {
+  const out: Record<string, string> = {};
+  if (source.kind === "dir") {
+    const root = join(source.dir, "specs");
+    if (!existsSync(root)) return out;
+    for (const e of await readdir(root, { recursive: true, withFileTypes: true })) {
+      if (!e.isFile() || e.name !== "spec.md" || e.parentPath === root) continue;
+      const cap = relative(root, e.parentPath).split(sep).join("/");
+      out[cap] = await readFile(join(e.parentPath, e.name), "utf8").catch(() => "");
+    }
+    return out;
+  }
+  const root = `${source.dir}/specs/`;
+  const listed = await git(source.repo, ["ls-tree", "-r", "--name-only", source.ref, "--", root]).catch(() => "");
+  for (const f of listed.split("\n").filter((f) => f.startsWith(root) && f.endsWith("/spec.md"))) {
+    out[f.slice(root.length, -"/spec.md".length)] = await git(source.repo, ["show", `${source.ref}:${f}`]).catch(() => "");
+  }
+  return out;
 }
 
 /**

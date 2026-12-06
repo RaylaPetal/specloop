@@ -8,6 +8,9 @@ export interface ShellResult {
   durationMs: number;
 }
 
+/** Timeout for test, setup and gate commands (`SPECLOOP_TEST_TIMEOUT_MS`, 15 minutes by default). */
+export const TEST_TIMEOUT_MS = Number(process.env.SPECLOOP_TEST_TIMEOUT_MS ?? 15 * 60_000);
+
 export function sh(
   command: string,
   opts: { cwd: string; timeoutMs?: number; signal?: AbortSignal; env?: NodeJS.ProcessEnv; onChunk?: (s: string) => void },

@@ -223,7 +223,7 @@ function buildMenu() {
     { role: "editMenu" },
     {
       label: "View",
-      submenu: [{ role: "reload" }, { role: "toggleDevTools" }, { type: "separator" }, { role: "resetZoom" }, { role: "zoomIn" }, { role: "zoomOut" }, { type: "separator" }, { role: "togglefullscreen" }],
+      submenu: [{ label: "Inbox", accelerator: "CmdOrCtrl+I", click: go("/inbox") }, { label: "Insights", click: go("/insights") }, { label: "Specs", click: go("/specs") }, { type: "separator" }, { role: "reload" }, { role: "toggleDevTools" }, { type: "separator" }, { role: "resetZoom" }, { role: "zoomIn" }, { role: "zoomOut" }, { type: "separator" }, { role: "togglefullscreen" }],
     },
     { role: "windowMenu" },
   ];
@@ -244,6 +244,8 @@ async function smokeTest(url: string) {
     checks.changes = Array.isArray(await (await fetch(`${url}/api/changes`)).json());
     checks.limits = ((await (await fetch(`${url}/api/settings/limits`)).json()) as { changes?: { value: number } }).changes?.value;
     checks.worktrees = typeof ((await (await fetch(`${url}/api/worktrees/usage`)).json()) as { totalBytes?: number }).totalBytes === "number";
+    checks.insights = typeof ((await (await fetch(`${url}/api/insights`)).json()) as { totals?: object }).totals === "object";
+    checks.specs = Array.isArray(await (await fetch(`${url}/api/specs`)).json());
     checks.agents = await (await fetch(`${url}/api/agents`)).json();
     const models = (await (await fetch(`${url}/api/models`)).json()) as Record<string, { models: unknown[] }>;
     checks.models = Object.fromEntries(Object.entries(models).map(([k, v]) => [k, v.models.length]));

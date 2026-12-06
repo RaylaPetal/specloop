@@ -15,7 +15,7 @@ export const codexAdapter: AgentAdapter = {
   },
 
   async run(req: AgentRunRequest): Promise<AgentRunResult> {
-    const tools = await sessionTools(req.cwd, req.phase);
+    const tools = await sessionTools(req.cwd, req.phase, req.docs);
     const apiKey = process.env.CODEX_API_KEY || process.env.OPENAI_API_KEY;
     // MCP servers go in as per-session --config overrides; ~/.codex/config.toml is left untouched.
     const codex = new Codex({

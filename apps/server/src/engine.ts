@@ -1,27 +1,42 @@
 import PQueue from "p-queue";
 import { createHash } from "node:crypto";
 import { existsSync } from "node:fs";
-import { cp, mkdir, readdir, readFile, rm, stat, writeFile } from "node:fs/promises";
+import { cp, mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import {
   AGENT_KINDS,
+  changePhases,
+  deliveryRefusal,
+  effectiveExpectation,
+  exploreFor,
+  GATES,
+  nextPhase,
   PIPELINE,
+  presetOf,
   gateOf,
   PHASE_LABEL,
   type AgentConfig,
+  type CheckpointKind,
+  sendable,
   type AgentKind,
   type AgentPhase,
   type Change,
+  type ChangeType,
   type Phase,
   type PhaseOutput,
   type Project,
   type LastStep,
+  type GateResult,
   type TestCaseResult,
+  type TestCheck,
+  type TestLabel,
 } from "@specloop/shared";
 import { adapters, AgentError, tail } from "./agents/index.js";
 import { emptyState, type EngineState } from "./db.js";
-import { failureSignature, parseTestReport } from "./junit.js";
+import { failureSignature, readReports } from "./junit.js";
+import { GATE_LABEL, gateCommand, gateMode, runGate } from "./gates.js";
 import { DOCS_DIR, WORKTREES_DIR } from "./paths.js";
+import { runRedGreen, withTypeRules } from "./redgreen.js";
 import {
   applyInstructions,
   archiveChange,
@@ -33,6 +48,7 @@ import {
   isOpenSpecRepo,
   projectContext,
   seedLocalSpecs,
+  setSkipSpecs,
   specsIgnored,
   syncLocalChange,
   validateChange,
@@ -44,12 +60,11 @@ import { relatedCapabilities } from "./specs.js";
 import { readLimits } from "./limits.js";
 import { buildPrompt, changeDir, reviewFeedback, SYSTEM_PROMPT, type ParentContext } from "./prompts.js";
 import { outputJsonSchema, parseOutput } from "./schema.js";
-import { exec, git, gitRun, sh } from "./shell.js";
-import { toolStatus } from "./tools.js";
+import { exec, git, gitRun, sh, TEST_TIMEOUT_MS } from "./shell.js";
+import { toolStatus, wantsDocs } from "./tools.js";
 import type { Store } from "./store.js";
 
 const COMMIT_ID = ["-c", "user.name=Specloop", "-c", "user.email=specloop@localhost"];
-const TEST_TIMEOUT_MS = Number(process.env.SPECLOOP_TEST_TIMEOUT_MS ?? 15 * 60_000);
 
 class Interrupted extends Error {
   constructor(readonly reason: "pause" | "cancel") {
@@ -57,12 +72,22 @@ class Interrupted extends Error {
   }
 }
 
-/** Halts the run loop and moves the change to a terminal or waiting status. */
+/**
+ * Halts the run loop and moves the change to a terminal or waiting status. A stop at `awaiting_approval` names the
+ * checkpoint it opens; `needs_attention` always opens `needs_you`.
+ */
 class Halt extends Error {
-  constructor(readonly status: Change["status"], message: string) {
+  constructor(
+    readonly status: Change["status"],
+    message: string,
+    readonly checkpoint?: CheckpointKind,
+  ) {
     super(message);
   }
 }
+
+/** Title prefix of the warning logged when a stall switches implement to the escalation agent (Insights counts it). */
+export const ESCALATION_TITLE = "Stalled: same failure twice. Escalating";
 
 const sha = (s: string | Buffer) => createHash("sha256").update(s).digest("hex");
 
@@ -128,7 +153,10 @@ export class Engine {
     if (a) {
       a.reason = "pause";
       a.abort.abort();
-    } else this.store.updateChange(id, { status: "paused" });
+    } else {
+      this.store.closeCheckpoint(id, "paused");
+      this.store.updateChange(id, { status: "paused" });
+    }
   }
 
   cancel(id: string) {
@@ -136,7 +164,10 @@ export class Engine {
     if (a) {
       a.reason = "cancel";
       a.abort.abort();
-    } else this.store.updateChange(id, { status: "cancelled" });
+    } else {
+      this.store.closeCheckpoint(id, "cancelled");
+      this.store.updateChange(id, { status: "cancelled" });
+    }
   }
 
   resume(id: string) {
@@ -144,6 +175,7 @@ export class Engine {
     const cap = row?.pipeline.loop.maxCostUsd;
     // Resuming after hitting the cost cap allows another cap's worth of spend.
     if (row && cap && row.costUsd - row.state.costCapBase >= cap) this.store.updateState(id, { costCapBase: row.costUsd });
+    this.store.closeCheckpoint(id, "resumed");
     this.store.updateChange(id, { status: "queued", error: "" });
     this.enqueue(id);
   }
@@ -159,6 +191,21 @@ export class Engine {
       this.store.updateState(id, { proposalApproved: true });
       this.log(id, "status", "Proposal accepted");
     } else this.store.updateState(id, { tasksApproved: true });
+    this.store.closeCheckpoint(id, "approved");
+    this.resume(id);
+  }
+
+  /**
+   * Turns a finished spike into a Feature that explored: it goes on to the proposal, which starts from the exploration
+   * and the maintainer's answers, exactly like answering a Feature's Explore pause.
+   */
+  continueAsFeature(id: string, notes = "") {
+    const { change } = this.ctx(id);
+    if (change.type !== "spike") throw new Error("Only a spike can be continued as a feature");
+    if (this.active.has(id) || change.status !== "done") throw new Error("Continue a spike once its exploration is done");
+    this.store.updateState(id, { exploreNotes: notes.trim() });
+    this.store.updateChange(id, { type: "feature", explore: true, phase: "propose" });
+    this.log(id, "status", "Continued as a feature", notes.trim());
     this.resume(id);
   }
 
@@ -181,6 +228,7 @@ export class Engine {
     this.store.updateState(id, { feedback: feedback.trim(), proposalApproved: false });
     this.store.updateChange(id, { phase: "propose" });
     this.log(id, "status", "Changes requested on the proposal", feedback.trim());
+    this.store.closeCheckpoint(id, "changes_requested");
     this.resume(id);
   }
 
@@ -195,6 +243,8 @@ export class Engine {
         exploreNotes: idx > PIPELINE.indexOf("explore") ? row.state.exploreNotes : "",
         proposalApproved: row.state.proposalApproved && idx > PIPELINE.indexOf("propose"),
         costCapBase: row.state.costCapBase,
+        // The branch isn't reset, so a new baseline would see the change's own code.
+        gateBaseline: row.state.gateBaseline,
       });
       this.store.updateChange(id, { phase, iteration: 0, lockCommit: "", ...(phase === "explore" ? { explore: true } : {}) });
     } else {
@@ -203,6 +253,7 @@ export class Engine {
     }
     this.store.updateState(id, { instruction: instruction.trim() });
     if (instruction.trim()) this.log(id, "status", `Rerun from ${PHASE_LABEL[phase]} with your instruction`, instruction.trim());
+    this.store.closeCheckpoint(id, "rerun");
     this.resume(id);
   }
 
@@ -225,29 +276,44 @@ export class Engine {
     const abort = new AbortController();
     const slot: { abort: AbortController; reason?: "pause" | "cancel" } = { abort };
     this.active.set(id, slot);
+    let finish: (() => void) | undefined;
     try {
       const change = this.store.getChange(id);
       if (!change || change.status !== "queued") return;
+      // Whatever path re-queued it, a running change waits at no checkpoint.
+      this.store.closeCheckpoint(id, "resumed");
       this.store.updateChange(id, { status: "running", error: "" });
       await this.ensureWorktree(id);
       await this.prepareWorktree(id);
       await this.loop(id, abort.signal, slot);
     } catch (err) {
+      // The final status is applied after the specs are mirrored (below), so whoever sees the change stop
+      // (the board, Archive spec, a test) finds the documents already in the maintainer's checkout.
       if (err instanceof Interrupted || slot.reason) {
         const reason = err instanceof Interrupted ? err.reason : slot.reason!;
-        this.store.updateChange(id, { status: reason === "pause" ? "paused" : "cancelled" });
-        this.log(id, "status", reason === "pause" ? "Paused" : "Cancelled");
+        finish = () => {
+          this.store.updateChange(id, { status: reason === "pause" ? "paused" : "cancelled" });
+          this.log(id, "status", reason === "pause" ? "Paused" : "Cancelled");
+        };
       } else if (err instanceof Halt) {
-        this.store.updateChange(id, { status: err.status, error: err.status === "done" ? "" : err.message });
-        this.log(id, err.status === "done" ? "status" : err.status === "awaiting_approval" ? "status" : "error", err.message);
+        finish = () => {
+          // Opened before the status changes, so the emitted change already carries its checkpoint.
+          if (err.status === "needs_attention") this.store.openCheckpoint(id, "needs_you");
+          else if (err.status === "awaiting_approval" && err.checkpoint) this.store.openCheckpoint(id, err.checkpoint);
+          this.store.updateChange(id, { status: err.status, error: err.status === "done" ? "" : err.message });
+          this.log(id, err.status === "done" ? "status" : err.status === "awaiting_approval" ? "status" : "error", err.message);
+        };
       } else {
         const msg = err instanceof Error ? err.message : String(err);
-        this.store.updateChange(id, { status: "failed", error: msg });
-        this.log(id, "error", "Run failed", msg);
+        finish = () => {
+          this.store.updateChange(id, { status: "failed", error: msg });
+          this.log(id, "error", "Run failed", msg);
+        };
       }
     } finally {
-      this.active.delete(id);
       await this.syncSpecs(id);
+      finish?.();
+      this.active.delete(id);
     }
   }
 
@@ -272,6 +338,7 @@ export class Engine {
    */
   async ship(id: string, how: "merged" | "committed" | "manual") {
     const { change, project, state } = this.ctx(id);
+    if (deliveryRefusal(change)) throw new Error(deliveryRefusal(change));
     if (change.status !== "done") throw new Error("Only finished changes can be shipped");
     if (!change.shippedAt) {
       this.store.updateChange(id, { shippedAt: Date.now() });
@@ -326,6 +393,7 @@ export class Engine {
    */
   async syncWithBase(id: string, mode: "merge" | "manual" | "agent") {
     const { change, project, state } = this.ctx(id);
+    if (deliveryRefusal(change)) throw new Error(deliveryRefusal(change));
     if (this.active.has(id) || change.status === "running" || change.status === "queued") throw new Error("Pause the change before syncing it");
     if (change.delivery === "shipped" || change.status === "cancelled") throw new Error("Shipped and cancelled changes aren't synced");
     const behind = await behindBase(change, project);
@@ -337,7 +405,9 @@ export class Engine {
     const n = `${behind.count} commit${behind.count === 1 ? "" : "s"}`;
     const baseHead = await git(cwd, ["rev-parse", base]);
 
+    // Syncing answers whatever checkpoint the change waited at; a manual merge opens a sync checkpoint below.
     if (!behind.conflicts.length) {
+      this.store.closeCheckpoint(id, "synced");
       await git(cwd, [...COMMIT_ID, "merge", "--no-edit", "-m", `specloop(${change.slug}): sync with ${base}`, baseHead]);
       this.store.updateState(id, { syncBase: baseHead });
       this.log(id, "status", `Merged ${n} from ${base}`, "Verifying the acceptance tests again.");
@@ -346,11 +416,13 @@ export class Engine {
     if (mode === "merge") throw new Error(`Merging ${base} conflicts in:\n${behind.conflicts.join("\n")}\nResolve it yourself or let the agent do it.`);
     const locked = behind.conflicts.filter((f) => state.testFiles.includes(f));
     if (mode === "agent" && locked.length) throw new Error(`The conflicts touch locked acceptance tests, which the agent may not edit:\n${locked.join("\n")}\nResolve them yourself.`);
+    this.store.closeCheckpoint(id, "synced");
 
     // Leaves conflict markers in the worktree; exit 1 is the expected "conflicts" answer.
     await gitRun(cwd, [...COMMIT_ID, "merge", "--no-commit", "--no-ff", baseHead]);
     this.store.updateState(id, { syncBase: baseHead });
     if (mode === "manual") {
+      this.store.openCheckpoint(id, "sync");
       this.store.updateChange(id, { syncConflicts: behind.conflicts, status: "awaiting_approval", phase: "verify", error: "" });
       this.log(id, "status", `Merging ${n} from ${base}: resolve the conflicts`, `In ${cwd}:\n${behind.conflicts.join("\n")}\nCommit the merge, then continue.`);
       return;
@@ -374,7 +446,7 @@ export class Engine {
   }
 
   /**
-   * Sends the maintainer's pending diff comments (and an optional overall note) to the implement agent as a new
+   * Sends the maintainer's pending diff comments and the selected GitHub comments (and an optional overall note) to the implement agent as a new
    * round: implement, verify, review, without rerunning the spec steps. The round doesn't count against the
    * automatic fix-round limit.
    */
@@ -385,10 +457,12 @@ export class Engine {
     if (gateOf(change) && gateOf(change) !== "tasks") throw new Error("Finish the current checkpoint first");
     if (change.delivery === "shipped") throw new Error("This change has shipped; start a follow-up instead");
     if (!change.lockCommit) throw new Error("There's no code to review yet");
-    const pending = this.store.listComments(id).filter((c) => c.round === null);
-    if (!pending.length) throw new Error("Add at least one comment to the diff first");
+    // Specloop's own pending comments and the GitHub comments the maintainer selected; the rest stay pending.
+    const pending = this.store.listComments(id).filter(sendable);
+    if (!pending.length) throw new Error("Add a comment to the diff or select a GitHub comment first");
     const round = Math.max(0, ...this.store.listComments(id).map((c) => c.round ?? 0)) + 1;
     this.store.stampComments(pending.map((c) => c.id), round);
+    this.store.closeCheckpoint(id, "review_sent");
     this.store.updateState(id, {
       feedback: reviewFeedback(note, pending),
       reviewRound: round,
@@ -412,6 +486,7 @@ export class Engine {
     const markers = await gitRun(cwd, ["grep", "-l", "-E", "^(<<<<<<<|>>>>>>>) ", "--", ...change.syncConflicts]);
     if (markers.code === 0) throw new Error(`Conflict markers are still in:\n${markers.stdout.trim()}`);
     this.store.updateChange(id, { syncConflicts: [] });
+    this.store.closeCheckpoint(id, "resolved");
     this.log(id, "status", "Merge resolved", "Verifying the acceptance tests again.");
     this.verifyAfterSync(id);
   }
@@ -434,6 +509,7 @@ export class Engine {
 
   async archiveSpec(id: string): Promise<string> {
     const { change, project } = this.ctx(id);
+    if (deliveryRefusal(change)) throw new Error(deliveryRefusal(change));
     if (change.status !== "done") throw new Error("Only finished changes can be archived");
     if (change.specArchive) return change.specArchive;
     if (!(change.specsLocal || (await specsIgnored(project.repoPath)))) {
@@ -497,7 +573,7 @@ export class Engine {
     if (!existsSync(project.repoPath)) throw new Halt("failed", `Repository not found: ${project.repoPath}`);
     await mkdir(WORKTREES_DIR, { recursive: true });
     const path = join(WORKTREES_DIR, change.id);
-    const branch = change.branch || `specloop/${change.slug}-${change.id.slice(0, 4)}`;
+    const branch = branchOf(change);
     // A follow-up of an unshipped change builds on that change's branch; otherwise on the base branch.
     const parent = change.parentId ? this.store.getChange(change.parentId) : null;
     const fromParent = !!parent?.branch && parent.delivery !== "shipped" && (await git(project.repoPath, ["rev-parse", "--verify", "--quiet", `refs/heads/${parent.branch}`]).then(() => true, () => false));
@@ -557,7 +633,12 @@ export class Engine {
     }
     // A verify-only pass (after a sync) keeps the archived spec as it is; recreating the change folder would leave a
     // stray, uncommitted openspec/changes/<slug>/ behind.
-    if (!state.verifyOnly) await ensureChange(cwd, change.slug);
+    if (!state.verifyOnly) {
+      await ensureChange(cwd, change.slug);
+      // Refactors and upgrades write no delta specs: OpenSpec must know, or strict validation fails. A spike never
+      // validates, so it isn't marked.
+      if (presetOf(change.type).deltaSpecs === "none" && changePhases(change).includes("tasks")) await setSkipSpecs(cwd, change.slug, true);
+    }
     const pipeline = change.pipeline;
     const realAgents = [...Object.values(pipeline.phases), pipeline.loop.escalation].some((c) => c && c.agent !== "fake");
     const codegraph = realAgents ? (await toolStatus()).find((t) => t.id === "codegraph") : undefined;
@@ -579,57 +660,89 @@ export class Engine {
       if (cap && change.costUsd - state.costCapBase >= cap)
         throw new Halt("needs_attention", `Spent $${change.costUsd.toFixed(2)}, past the $${cap.toFixed(2)} cost cap. Resume to allow another $${cap.toFixed(2)}.`);
 
+      // The proposal checkpoint stands before whichever step the type runs after the proposal.
+      if (change.phase === nextPhase(change, "propose") && pipeline.loop.proposalGate && !state.proposalApproved)
+        throw new Halt("awaiting_approval", "Proposal ready: accept it, edit it, or ask for changes", "proposal");
+
       switch (change.phase) {
-        case "explore":
+        case "explore": {
           await this.agentPhase(id, "explore", pipeline.phases.explore, signal);
           await this.commit(change.worktreePath, `specloop(${change.slug}): explore`);
-          this.store.updateChange(id, { phase: "propose" });
-          throw new Halt("awaiting_approval", "Exploration ready: read it, answer its open questions if you like, then continue to the proposal");
+          const next = nextPhase(change, "explore");
+          // A spike ends here: the exploration is what it delivers (nothing to archive, no branch to ship).
+          if (!next) throw new Halt("done", "Spike finished: the exploration is ready. Read it, then continue it as a feature if it's worth building");
+          this.store.updateChange(id, { phase: next });
+          throw new Halt("awaiting_approval", "Exploration ready: read it, answer its open questions if you like, then continue to the proposal", "exploration");
+        }
 
         case "propose": {
           const revision = !!state.feedback;
           await this.agentPhase(id, "propose", pipeline.phases.propose, signal);
           this.store.updateState(id, { feedback: "" });
           await this.commit(change.worktreePath, `specloop(${change.slug}): ${revision ? "revise proposal" : "propose"}`);
-          this.store.updateChange(id, { phase: "design" });
+          this.store.updateChange(id, { phase: nextPhase(change, "propose")! });
           if (pipeline.loop.proposalGate && !state.proposalApproved)
-            throw new Halt("awaiting_approval", "Proposal ready: accept it, edit it, or ask for changes");
+            throw new Halt("awaiting_approval", "Proposal ready: accept it, edit it, or ask for changes", "proposal");
           break;
         }
 
         case "design":
-          if (pipeline.loop.proposalGate && !state.proposalApproved)
-            throw new Halt("awaiting_approval", "Proposal ready: accept it, edit it, or ask for changes");
           await this.agentPhase(id, "design", pipeline.phases.design, signal);
           await this.commit(change.worktreePath, `specloop(${change.slug}): design`);
-          this.store.updateChange(id, { phase: "tasks" });
+          this.store.updateChange(id, { phase: nextPhase(change, "design")! });
           break;
 
         case "tasks": {
           await this.agentPhase(id, "tasks", pipeline.phases.tasks, signal);
           await this.validateSpec(id, signal);
           await this.commit(change.worktreePath, `specloop(${change.slug}): tasks`);
-          this.store.updateChange(id, { phase: "tests" });
+          this.store.updateChange(id, { phase: nextPhase(change, "tasks")! });
           if (pipeline.loop.approvalGate && !state.tasksApproved)
-            throw new Halt("awaiting_approval", "Spec ready: waiting for approval before tests and implementation");
+            throw new Halt("awaiting_approval", "Spec ready: waiting for approval before tests and implementation", "tasks");
           break;
         }
 
         case "tests": {
           if (pipeline.loop.approvalGate && !state.tasksApproved)
-            throw new Halt("awaiting_approval", "Spec ready: waiting for approval before tests and implementation");
-          const out = await this.agentPhase(id, "tests", pipeline.phases.tests, signal);
-          const testCommand = out.testCommand.trim() || project.testCommand;
-          if (!testCommand) throw new Halt("needs_attention", "No test command: set one on the project or let the tests agent provide it");
-          const testFiles = [...new Set(out.testFiles.map((f) => f.replace(/^\.\//, "")))];
+            throw new Halt("awaiting_approval", "Spec ready: waiting for approval before tests and implementation", "tasks");
+          await this.takeGateBaseline(id, signal);
+          // After "Rerun from", the feature code from earlier rounds is still on the branch: new tests would pass.
+          const implemented = this.store.listRuns(id).some((r) => r.phase === "implement" && r.status === "succeeded");
+          let out: PhaseOutput<"tests">;
+          let testCommand: string;
+          let testFiles: string[];
+          let labels: TestLabel[];
+          for (let attempt = 0; ; attempt++) {
+            out = await this.agentPhase(id, "tests", pipeline.phases.tests, signal);
+            testCommand = out.testCommand.trim() || project.testCommand;
+            if (!testCommand) throw new Halt("needs_attention", "No test command: set one on the project or let the tests agent provide it");
+            labels = out.tests.map((l) => ({ ...l, file: l.file.replace(/^\.\//, "") }));
+            testFiles = [...new Set([...out.testFiles.map((f) => f.replace(/^\.\//, "")), ...labels.map((l) => l.file)])];
+            if (implemented) {
+              this.log(id, "warning", "Red-before-green check skipped", "This change's branch already holds an implementation from an earlier run, so new tests could pass without proving anything. The tests are locked without the check.");
+              break;
+            }
+            const mismatches = (await this.redGreen(id, out, labels, testCommand, testFiles, signal)).filter((c) => c.result === "mismatch");
+            if (!mismatches.length) break;
+            if (attempt >= 2) {
+              this.store.updateState(id, { feedback: "" });
+              throw new Halt("needs_attention", "The acceptance tests did not pass the red-before-green check; see Activity");
+            }
+            this.store.updateState(id, {
+              feedback:
+                `The red-before-green check ran your tests before any feature code exists, and these did not behave as labelled. ` +
+                `Fix the tests (or their labels), then return them again:\n` +
+                mismatches.map((m) => `- ${m.file ? `\`${m.file}\` › ` : ""}${m.name} (${m.expectation}: must ${m.expectation === "new" ? "fail" : "pass"} before implementation): ${m.reason}`).join("\n"),
+            });
+          }
           const lockedHashes: Record<string, string> = {};
           for (const f of testFiles) {
             const p = join(change.worktreePath, f);
             if (existsSync(p)) lockedHashes[f] = sha(await readFile(p));
           }
           const lock = await this.commit(change.worktreePath, `specloop(${change.slug}): lock acceptance tests`);
-          this.store.updateState(id, { testFiles: Object.keys(lockedHashes), lockedHashes, testCommand, junitPath: out.junitPath.trim() || project.junitPath, feedback: "" });
-          this.store.updateChange(id, { phase: "implement", iteration: 1, lockCommit: lock });
+          this.store.updateState(id, { testFiles: Object.keys(lockedHashes), lockedHashes, testCommand, junitPath: out.junitPath.trim() || project.junitPath, testLabels: labels, feedback: "" });
+          this.store.updateChange(id, { phase: nextPhase(change, "tests")!, iteration: 1, lockCommit: lock });
           this.log(id, "status", `Locked ${Object.keys(lockedHashes).length} test file(s)`, Object.keys(lockedHashes).join("\n"));
           break;
         }
@@ -646,7 +759,7 @@ export class Engine {
               : "",
             reviewRound: 0,
           });
-          this.store.updateChange(id, { phase: "verify" });
+          this.store.updateChange(id, { phase: nextPhase(change, "implement")! });
           break;
         }
 
@@ -660,7 +773,7 @@ export class Engine {
           }
           if (state.verifyOnly) this.store.updateState(id, { verifyOnly: false });
           if (ok) {
-            this.store.updateChange(id, { phase: "review" });
+            this.store.updateChange(id, { phase: nextPhase(change, "verify")! });
             break;
           }
           await this.nextIteration(id);
@@ -685,6 +798,79 @@ export class Engine {
         }
       }
     }
+  }
+
+  /**
+   * Runs each configured quality gate once on the worktree as it is before the change (after the setup command), and
+   * records whether it passed. Only gates without a baseline yet: retries and resumes don't take it again.
+   */
+  private async takeGateBaseline(id: string, signal: AbortSignal) {
+    const { change, state, project } = this.ctx(id);
+    const missing = GATES.filter((g) => gateCommand(project, g) && state.gateBaseline[g] === undefined);
+    if (!missing.length) return;
+    const cwd = change.worktreePath;
+    const interrupted = () => new Interrupted(this.active.get(id)?.reason ?? "pause");
+    this.log(id, "status", "Taking the quality gate baseline", missing.map((g) => `${GATE_LABEL[g]}: ${gateCommand(project, g)}`).join("\n"));
+    if (project.setupCommand.trim()) {
+      this.log(id, "command", `$ ${project.setupCommand}`);
+      const s = await sh(project.setupCommand, { cwd, signal, timeoutMs: TEST_TIMEOUT_MS });
+      if (signal.aborted) throw interrupted();
+      if (s.code !== 0) this.log(id, "warning", `Setup failed before the gate baseline (exit ${s.code})`, tail(s.output, 3000));
+    }
+    const baseline = { ...state.gateBaseline };
+    for (const g of missing) {
+      const cmd = gateCommand(project, g);
+      this.log(id, "command", `$ ${cmd}`);
+      const r = await runGate(cmd, cwd, signal);
+      if (signal.aborted) throw interrupted();
+      baseline[g] = r.code === 0;
+      this.store.updateState(id, { gateBaseline: baseline });
+      this.log(
+        id,
+        "test",
+        r.code === 0 ? `✓ ${GATE_LABEL[g]} passes before the change` : `✗ ${GATE_LABEL[g]} fails before the change (exit ${r.code})`,
+        r.code === 0 ? "" : `It runs as advisory for this change.\n${tail(r.output, 1500)}`,
+      );
+    }
+  }
+
+  /**
+   * Red-before-green: runs the new tests before any feature code exists and compares each with its expectation.
+   * Recorded as a system run of the tests phase; mismatches are logged as warnings.
+   */
+  private async redGreen(id: string, out: PhaseOutput<"tests">, labels: TestLabel[], testCommand: string, testFiles: string[], signal: AbortSignal): Promise<TestCheck[]> {
+    const { change, project } = this.ctx(id);
+    const pr = this.store.startRun({ changeId: id, phase: "tests", iteration: change.iteration, agent: "system", model: "", effort: "" });
+    this.log(id, "test", "Red-before-green check", "Running the new tests before any feature code exists.", pr.id);
+    const { checks: own } = await runRedGreen({
+      cwd: change.worktreePath,
+      labels,
+      expectationOf: (l) => effectiveExpectation(l, change),
+      testFiles,
+      testCommand,
+      fileCommand: out.fileCommand,
+      junitPath: out.junitPath.trim() || project.junitPath,
+      signal,
+      onCommand: (c) => this.log(id, "command", `$ ${c}`, "", pr.id),
+    });
+    if (signal.aborted) {
+      this.store.finishRun(pr.id, { status: "cancelled" });
+      throw new Interrupted(this.active.get(id)?.reason ?? "pause");
+    }
+    const checks = withTypeRules(change.type, labels, own);
+    const mismatches = checks.filter((c) => c.result === "mismatch");
+    const unchecked = checks.filter((c) => c.result === "unchecked");
+    for (const m of mismatches)
+      this.log(id, "warning", `Red-before-green mismatch: ${m.name}`, `${m.file ? `${m.file}\n` : ""}Labelled ${m.expectation}, so it must ${m.expectation === "new" ? "fail" : "pass"} before implementation: ${m.reason}`, pr.id);
+    if (unchecked.length)
+      this.log(id, "warning", `${unchecked.length} test(s) not checked before the lock`, `No report entry and no command to run their file alone:\n${unchecked.map((c) => `- ${c.file} › ${c.name}`).join("\n")}`, pr.id);
+    this.store.finishRun(pr.id, { status: mismatches.length ? "failed" : "succeeded", output: { checks }, error: mismatches.length ? `${mismatches.length} mismatch(es)` : "" });
+    if (!mismatches.length) {
+      const met = checks.filter((c) => c.result === "met");
+      const byFile = met.filter((c) => c.by === "file").length;
+      this.log(id, "status", "Red-before-green check passed", `${met.length} met${byFile ? ` (${byFile} by file)` : ""}`, pr.id);
+    }
+    return checks;
   }
 
   /** `openspec validate --strict` gate. Invalid specs go back to the tasks agent up to twice, then to a human. */
@@ -817,23 +1003,46 @@ export class Engine {
       }
     }
 
+    // Quality gates: once per round, after the tests whether they passed or not.
+    const gates: GateResult[] = [];
+    for (const g of GATES) {
+      const cmd = gateCommand(project, g);
+      if (!cmd) continue;
+      const { mode, reason } = gateMode(project, state.gateBaseline, g);
+      const r = await runGate(cmd, cwd, signal);
+      if (signal.aborted) throw new Interrupted(this.active.get(id)?.reason ?? "pause");
+      const res: GateResult = { gate: g, command: cmd, exitCode: r.code, passed: r.code === 0, durationMs: r.durationMs, mode, reason, outputTail: tail(r.output, 6000) };
+      gates.push(res);
+      this.log(
+        id,
+        "test",
+        res.passed ? `✓ ${GATE_LABEL[g]}` : `✗ ${GATE_LABEL[g]} (exit ${r.code})${mode === "advisory" ? `, advisory: ${reason}` : ""}`,
+        `$ ${cmd}${res.passed ? "" : `\n${tail(r.output, 1500)}`}`,
+        pr.id,
+      );
+    }
+    const blockingFails = gates.filter((g) => !g.passed && g.mode === "blocking");
+
     const flaky = [...statusByTest].filter(([, s]) => s.has("passed") && s.has("failed")).map(([n]) => n);
-    if (allPassed) {
-      this.store.finishRun(pr.id, { status: "succeeded", output: { runs } });
+    if (allPassed && !blockingFails.length) {
+      this.store.finishRun(pr.id, { status: "succeeded", output: { runs, gates } });
       this.store.updateState(id, { lastSignature: "", stallCount: 0 });
       this.log(id, "status", `All tests passed ${runs}× consistently`, "", pr.id);
       return true;
     }
 
-    const f = firstFailure!;
-    const signature = failureSignature(f.results, f.output);
-    const failing = f.results.filter((t) => t.status === "failed");
+    const f = firstFailure;
+    // Failing blocking gates count in the stall fingerprint like failing tests (not stored with the test results).
+    const gateEntries: TestCaseResult[] = blockingFails.map((g) => ({ name: `gate:${g.gate}`, status: "failed" }));
+    const signature = failureSignature([...(f?.results ?? []), ...gateEntries], f?.output ?? "");
+    const failing = f?.results.filter((t) => t.status === "failed") ?? [];
     const feedback = [
       flaky.length ? `FLAKY (passed in some runs, failed in others; find the nondeterminism):\n${flaky.map((n) => `- ${n}`).join("\n")}` : "",
       failing.length && failing[0].name !== "(suite)"
         ? `Failing tests:\n${failing.map((t) => `- ${t.name}${t.message ? `\n  ${t.message.slice(0, 600).replace(/\n/g, "\n  ")}` : ""}`).join("\n")}`
         : "",
-      `Test output (tail):\n\`\`\`\n${tail(f.output, 2500)}\n\`\`\``,
+      f ? `Test output (tail):\n\`\`\`\n${tail(f.output, 2500)}\n\`\`\`` : "",
+      ...blockingFails.map((g) => `${GATE_LABEL[g.gate]} failed (\`${g.command}\`, exit ${g.exitCode}):\n\`\`\`\n${tail(g.outputTail, 2500)}\n\`\`\``),
       state.feedback,
     ]
       .filter(Boolean)
@@ -846,15 +1055,16 @@ export class Engine {
       const esc = change.pipeline.loop.escalation;
       if (esc && !escalated) {
         escalated = true;
-        this.log(id, "warning", `Stalled: same failure twice. Escalating to ${esc.agent}${esc.model ? ` ${esc.model}` : ""} (${esc.effort})`, "", pr.id);
+        this.log(id, "warning", `${ESCALATION_TITLE} to ${esc.agent}${esc.model ? ` ${esc.model}` : ""} (${esc.effort})`, "", pr.id);
       } else {
-        this.store.finishRun(pr.id, { status: "failed", error: "stalled" });
+        this.store.finishRun(pr.id, { status: "failed", error: "stalled", output: { signature, flaky, gates } });
         this.store.updateState(id, { feedback, lastSignature: signature, stallCount, escalated });
         throw new Halt("needs_attention", "Stalled: the same tests keep failing after escalation");
       }
     } else stallCount = 0;
 
-    this.store.finishRun(pr.id, { status: "failed", error: `${failing.length} failing`, output: { signature, flaky } });
+    const why = [failing.length ? `${failing.length} failing` : f ? "tests failed" : "", ...blockingFails.map((g) => `${GATE_LABEL[g.gate]} failed`)].filter(Boolean).join(", ");
+    this.store.finishRun(pr.id, { status: "failed", error: why, output: { signature, flaky, gates } });
     this.store.updateState(id, { feedback, lastSignature: signature, stallCount, escalated });
     return false;
   }
@@ -887,12 +1097,13 @@ export class Engine {
     const run = this.store.startRun({ changeId: id, phase, iteration: change.iteration, agent: cfg.agent, model: cfg.model, effort: cfg.effort });
     this.log(id, "status", `${PHASE_LABEL[phase]} started`, `${cfg.agent}${cfg.model ? ` · ${cfg.model}` : ""} · effort ${cfg.effort}`, run.id);
 
-    const guide = await openspecGuide(phase, change.worktreePath, change.slug);
+    const guide = await openspecGuide(phase, change.type, change.worktreePath, change.slug);
     const resumeSessionId = this.specSession(id, phase, cfg);
     if (resumeSessionId) this.log(id, "status", "Continuing the previous spec session", "Keeps what the agent already read, instead of exploring the code again.", run.id);
     const parent = await this.parentContext(change, project);
     const related = phase === "explore" || phase === "propose" ? await relatedCapabilities(project, change.title, change.request) : undefined;
-    const prompt = buildPrompt(phase, { project, change, state, decisions, baseCommit: change.baseCommit, guide, parent, related });
+    const gates = phase === "review" ? latestGates(this.store.listRuns(id)) : undefined;
+    const prompt = buildPrompt(phase, { project, change, state, decisions, baseCommit: change.baseCommit, guide, parent, related, gates });
     const exec = async () => {
       let lastErr: unknown;
       // One retry for transient/parse failures; a second failure is real.
@@ -909,8 +1120,9 @@ export class Engine {
             outputSchema: outputJsonSchema(phase),
             config: cfg,
             readOnly,
+            docs: wantsDocs(change.type, phase),
             signal,
-            meta: { changeSlug: change.slug, iteration: change.iteration, changeDir: changeDir(change) },
+            meta: { changeSlug: change.slug, iteration: change.iteration, changeDir: changeDir(change), changeType: change.type },
             onEvent: (e) => this.log(id, e.kind, e.title, e.body ?? "", run.id),
           });
           this.store.addUsage(id, res);
@@ -952,14 +1164,18 @@ const SPEC_CHAIN: AgentPhase[] = ["explore", "propose", "design", "tasks"];
  * What OpenSpec tells each phase: authoring instructions (with the project's context and rules from
  * openspec/config.yaml) for spec phases, apply instructions for implementation, and the project context otherwise.
  */
-async function openspecGuide(phase: AgentPhase, cwd: string, slug: string): Promise<string> {
+async function openspecGuide(phase: AgentPhase, type: ChangeType, cwd: string, slug: string): Promise<string> {
+  const both = async (a: "specs" | "design" | "tasks", b: "specs" | "design" | "tasks") =>
+    (await Promise.all([artifactInstructions(cwd, a, slug), artifactInstructions(cwd, b, slug)])).filter(Boolean).join("\n\n");
+  // The step that writes the delta specs gets OpenSpec's specs instructions too.
+  const specs = presetOf(type).deltaSpecs;
   switch (phase) {
     case "propose":
       return artifactInstructions(cwd, "proposal", slug);
     case "design":
-      return (await Promise.all([artifactInstructions(cwd, "specs", slug), artifactInstructions(cwd, "design", slug)])).filter(Boolean).join("\n\n");
+      return specs === "design" ? both("specs", "design") : artifactInstructions(cwd, "design", slug);
     case "tasks":
-      return artifactInstructions(cwd, "tasks", slug);
+      return specs === "tasks" ? both("specs", "tasks") : artifactInstructions(cwd, "tasks", slug);
     case "implement":
       return applyInstructions(cwd, slug);
     default:
@@ -967,11 +1183,10 @@ async function openspecGuide(phase: AgentPhase, cwd: string, slug: string): Prom
   }
 }
 
-/** A report file, or every .xml/.trx report in a folder (one per test project). */
-async function readReports(path: string): Promise<TestCaseResult[]> {
-  if (!(await stat(path)).isDirectory()) return parseTestReport(await readFile(path, "utf8"));
-  const files = (await readdir(path, { recursive: true })).filter((f) => /\.(xml|trx)$/i.test(f)).sort();
-  return (await Promise.all(files.map(async (f) => parseTestReport(await readFile(join(path, f), "utf8"))))).flat();
+/** Gate results of the change's latest verify run. */
+function latestGates(runs: { phase: string; output: unknown }[]): GateResult[] {
+  const verify = runs.filter((r) => r.phase === "verify").at(-1);
+  return (verify?.output as { gates?: GateResult[] } | null)?.gates ?? [];
 }
 
 function summarize(phase: AgentPhase, o: unknown): string {
@@ -988,8 +1203,21 @@ function summarize(phase: AgentPhase, o: unknown): string {
   }
 }
 
-export function newChangeRow(project: Project, title: string, request: string, pipeline: Change["pipeline"], explore = false) {
+/** The branch a change works on: the one it has, or the one it will get when it first runs. */
+export const branchOf = (c: { branch?: string; slug: string; id: string }) => c.branch || `specloop/${c.slug}-${c.id.slice(0, 4)}`;
+
+/** A new change's row. Whether it explores follows its type (only a Feature takes `explore` as asked). */
+export function newChangeRow(
+  project: Project,
+  title: string,
+  request: string,
+  pipeline: Change["pipeline"],
+  explore = false,
+  type: ChangeType = "feature",
+  issue?: { number: number; url: string },
+) {
   const now = Date.now();
+  const explores = exploreFor(type, explore);
   return {
     id: Math.random().toString(36).slice(2, 12),
     projectId: project.id,
@@ -997,9 +1225,12 @@ export function newChangeRow(project: Project, title: string, request: string, p
     title,
     request,
     status: "queued" as const,
-    phase: explore ? ("explore" as const) : ("propose" as const),
-    explore,
+    phase: changePhases({ type, explore: explores })[0],
+    explore: explores,
+    type,
     iteration: 0,
+    issueNumber: issue?.number ?? null,
+    issueUrl: issue?.url ?? "",
     pipeline,
     state: emptyState() as EngineState,
     createdAt: now,

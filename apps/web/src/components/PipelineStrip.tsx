@@ -1,6 +1,7 @@
 import { Fragment } from "react";
-import { changePhases, gateOf, PHASE_LABEL, type Change, type Gate, type Phase } from "@specloop/shared";
+import { changePhases, gateOf, PHASE_LABEL, skippedPhases, type Change, type Gate, type Phase } from "@specloop/shared";
 import { Check, RotateCcw } from "lucide-react";
+import { TypeBadge } from "./ChangeType";
 import { AGENT_LABEL } from "./status";
 import { cn } from "./ui";
 
@@ -36,13 +37,20 @@ function subtitle(change: Change, p: Phase) {
   return `${AGENT_LABEL[cfg.agent]}${cfg.model ? ` ${cfg.model}` : ""}, ${cfg.effort} effort`;
 }
 
-/** Compact one-line pipeline: a dot per phase, the current one highlighted, the fix-loop round beside Implement. */
+/**
+ * Compact one-line pipeline: the change's type, a dot per step it runs, the current one highlighted, the fix-loop round
+ * beside Implement, and the steps its type skips.
+ */
 export function PipelineStrip({ change, onSelect }: { change: Change; onSelect?: (p: Phase) => void }) {
   const phases = changePhases(change);
+  const skipped = skippedPhases(change);
   const max = change.pipeline.loop.maxIterations;
 
   return (
     <ol className="flex min-w-max items-center gap-1.5 py-2.5" aria-label={`Pipeline, currently at ${PHASE_LABEL[change.phase]}`}>
+      <li className="mr-1 shrink-0">
+        <TypeBadge type={change.type} />
+      </li>
       {phases.map((p, i) => {
         const s = stationState(change, phases, i);
         const prev = i > 0 ? stationState(change, phases, i - 1) : null;
@@ -67,6 +75,11 @@ export function PipelineStrip({ change, onSelect }: { change: Change; onSelect?:
           </Fragment>
         );
       })}
+      {skipped.length > 0 && (
+        <li className="ml-2 shrink-0 text-[12px] text-ink-faint" title="Steps this change type doesn't run">
+          skips {skipped.map((p) => PHASE_LABEL[p]).join(", ")}
+        </li>
+      )}
     </ol>
   );
 }

@@ -1,4 +1,5 @@
-import type { Change, ChangeDetail, PhaseOutput, PhaseRun } from "@specloop/shared";
+import { deliveryRefusal, LOW_CONFIDENCE, type Change, type ChangeDetail, type PhaseOutput, type PhaseRun } from "@specloop/shared";
+import { commentOnIssue } from "./github.js";
 import { exec, git } from "./shell.js";
 import type { Store } from "./store.js";
 
@@ -22,6 +23,7 @@ export async function pushAndOpenPr(store: Store, id: string): Promise<{ url: st
   try {
     const change = store.getChange(id);
     if (!change) throw new PrError("not found", 400);
+    if (deliveryRefusal(change)) throw new PrError(deliveryRefusal(change), 409);
     if (change.status !== "done") throw new PrError("Only finished changes can be pushed", 409);
     const project = store.getProject(change.projectId);
     if (!project) throw new PrError("Project no longer exists");
@@ -36,6 +38,13 @@ export async function pushAndOpenPr(store: Store, id: string): Promise<{ url: st
     });
     store.updateChange(id, { prUrl: pr.url, prState: "open" });
     store.addEvent(id, null, "status", pr.created ? "Pull request opened" : "Pushed to the open pull request", pr.url);
+    // Only when the PR is new: Push updates says nothing on the issue.
+    if (pr.created && change.issueNumber && project.issueComments) {
+      const n = change.issueNumber;
+      await commentOnIssue(project.repoPath, n, `Pull request opened: ${pr.url}`).catch((e) =>
+        store.addEvent(id, null, "warning", `Couldn't comment on issue #${n}`, errText(e)),
+      );
+    }
     return pr;
   } catch (e) {
     const err = e instanceof PrError ? e : new PrError(errText(e), 500);
@@ -65,7 +74,8 @@ export async function pushBranchAndOpenPr(o: { repo: string; branch: string; bas
   return { url, created: true };
 }
 
-async function gh(cwd: string, args: string[]) {
+/** Runs `gh`; a missing binary, a logged-out CLI and other failures become PrErrors meant for the user. */
+export async function gh(cwd: string, args: string[]) {
   return exec("gh", args, { cwd, timeoutMs: NET_TIMEOUT_MS }).catch((e: Error & { code?: string }) => {
     if (e.code === "ENOENT") throw new PrError("GitHub CLI (gh) not found. Install it from https://cli.github.com and run `gh auth login`.");
     const msg = errText(e);
@@ -81,7 +91,7 @@ async function pickRemote(cwd: string) {
 }
 
 /** Drops the "cmd args:" prefix exec adds, so the user sees what git/gh said. */
-function errText(e: unknown) {
+export function errText(e: unknown) {
   const m = e instanceof Error ? e.message : String(e);
   return m.replace(/^(git|gh) [^:]*: /, "").trim();
 }
@@ -94,6 +104,9 @@ function changeDetail(store: Store, change: Change): ChangeDetail {
     testRuns: store.listTestRuns(change.id),
     decisions: store.listDecisions(change.id),
     lockedFiles: store.getChangeRow(change.id)!.state.testFiles,
+    testLabels: store.getChangeRow(change.id)!.state.testLabels,
+    gateBaseline: store.getChangeRow(change.id)!.state.gateBaseline,
+    checkpoints: store.listCheckpoints(change.id),
     behind: null, // not used for the PR description
     unpushed: false,
     parent: change.parentId ? store.link(change.parentId) : null,
@@ -115,7 +128,10 @@ export function buildPrBody({ change, runs, testRuns, decisions, lockedFiles }: 
   const tasks = lastOutput(runs, "tasks");
   const review = lastOutput(runs, "review");
 
-  out.push("## Summary", "", proposal?.summary.trim() || change.request.trim(), "");
+  out.push("## Summary", "");
+  // Merging the PR closes the issue the change started from.
+  if (change.issueNumber) out.push(`Closes #${change.issueNumber}`, "");
+  out.push(proposal?.summary.trim() || change.request.trim(), "");
   if (proposal?.summary && change.request.trim()) {
     out.push("<details><summary>Original request</summary>", "", change.request.trim(), "", "</details>", "");
   }
@@ -159,7 +175,7 @@ export function buildPrBody({ change, runs, testRuns, decisions, lockedFiles }: 
     const cell = (s: string) => oneLine(s).replace(/\|/g, "\\|");
     for (const d of decisions) {
       const decided = d.override ? `${cell(d.override)} *(overridden by you)*` : cell(d.decision);
-      const conf = `${Math.round(d.confidence * 100)}%${!d.override && d.confidence < 0.6 ? " ⚠️" : ""}`;
+      const conf = `${Math.round(d.confidence * 100)}%${!d.override && d.confidence < LOW_CONFIDENCE ? " ⚠️" : ""}`;
       out.push(`| ${cell(d.question)} | ${decided} | ${conf} |`);
     }
     out.push("");

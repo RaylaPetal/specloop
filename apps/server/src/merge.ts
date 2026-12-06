@@ -1,4 +1,5 @@
 import { existsSync } from "node:fs";
+import { deliveryRefusal } from "@specloop/shared";
 import { PrError } from "./pr.js";
 import { git } from "./shell.js";
 import type { Store } from "./store.js";
@@ -27,6 +28,7 @@ export async function applyToBase(store: Store, id: string): Promise<{ base: str
   try {
     const change = store.getChange(id);
     if (!change) throw new PrError("not found");
+    if (deliveryRefusal(change)) throw new PrError(deliveryRefusal(change), 409);
     if (change.status !== "done") throw new PrError("Only finished changes can be applied", 409);
     const project = store.getProject(change.projectId);
     if (!project) throw new PrError("Project no longer exists");

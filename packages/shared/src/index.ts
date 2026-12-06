@@ -67,15 +67,174 @@ export function normalizePipeline<T extends PipelineConfig | null>(p: T): T {
   return p && { ...p, phases: withExplore(p.phases) as PipelineConfig["phases"], loop: { ...p.loop, proposalGate: p.loop.proposalGate ?? true, maxCostUsd: p.loop.maxCostUsd ?? null } };
 }
 
+// ---------- Change types ----------
+
+export const CHANGE_TYPES = ["feature", "bugfix", "refactor", "upgrade", "spike"] as const;
+export type ChangeType = (typeof CHANGE_TYPES)[number];
+
+/** What a change type does to the fixed pipeline, its acceptance tests and its delivery. */
+export interface ChangeTypePreset {
+  label: string;
+  /** One line for the new-change form. */
+  hint: string;
+  /** Steps this type never runs. */
+  skip: Phase[];
+  /** Whether it explores: a choice in the form, always, or never. */
+  explore: "option" | "always" | "never";
+  /** The step that writes the delta specs; "none" = the change declares `skip_specs`. */
+  deltaSpecs: "design" | "tasks" | "none";
+  /** "all-keeps": every acceptance test must pass before implementation, whatever its label. */
+  testExpectation: "label" | "all-keeps";
+  /** At least one acceptance test must be labelled `new`. */
+  requireNewTest: boolean;
+  /** Has a branch to push, apply or ship. */
+  delivers: boolean;
+  /** Phases that get library docs (Context7) on top of design, tests and implement. */
+  docsPhases: AgentPhase[];
+}
+
+export const CHANGE_TYPE_PRESETS: Record<ChangeType, ChangeTypePreset> = {
+  feature: {
+    label: "Feature",
+    hint: "New behaviour: proposal, specs & design, tasks, tests, code",
+    skip: [],
+    explore: "option",
+    deltaSpecs: "design",
+    testExpectation: "label",
+    requireNewTest: false,
+    delivers: true,
+    docsPhases: [],
+  },
+  bugfix: {
+    label: "Bugfix",
+    hint: "Starts from a test that reproduces the bug; no design step",
+    skip: ["explore", "design"],
+    explore: "never",
+    deltaSpecs: "tasks",
+    testExpectation: "label",
+    requireNewTest: true,
+    delivers: true,
+    docsPhases: [],
+  },
+  refactor: {
+    label: "Refactor",
+    hint: "Restructures code without changing behaviour; tests pin today's behaviour",
+    skip: ["explore"],
+    explore: "never",
+    deltaSpecs: "none",
+    testExpectation: "all-keeps",
+    requireNewTest: false,
+    delivers: true,
+    docsPhases: [],
+  },
+  upgrade: {
+    label: "Dependency upgrade",
+    hint: "Bumps a dependency and fixes what breaks; reads its changelog",
+    skip: ["explore", "design"],
+    explore: "never",
+    deltaSpecs: "none",
+    testExpectation: "all-keeps",
+    requireNewTest: false,
+    delivers: true,
+    docsPhases: ["propose"],
+  },
+  spike: {
+    label: "Spike",
+    hint: "Explores only and ends with the exploration; nothing to deliver",
+    skip: PIPELINE.filter((p) => p !== "explore"),
+    explore: "always",
+    deltaSpecs: "none",
+    testExpectation: "label",
+    requireNewTest: false,
+    delivers: false,
+    docsPhases: [],
+  },
+};
+
+/** The type's preset; an unknown stored value reads as a Feature. */
+export const presetOf = (type: ChangeType | undefined): ChangeTypePreset => CHANGE_TYPE_PRESETS[type ?? "feature"] ?? CHANGE_TYPE_PRESETS.feature;
+
+/** Whether a change explores: always or never for most types, the maintainer's choice for a Feature. */
+export function exploreFor(type: ChangeType, asked: boolean): boolean {
+  const e = presetOf(type).explore;
+  return e === "always" ? true : e === "never" ? false : asked;
+}
+
+/** The steps a change goes through, in pipeline order: its type's steps, with `explore` only when it explores. */
+export function changePhases(c: Pick<Change, "type" | "explore">): Phase[] {
+  const p = presetOf(c.type);
+  const explores = p.explore === "always" || (p.explore === "option" && c.explore);
+  return PIPELINE.filter((ph) => !p.skip.includes(ph) && (ph !== "explore" || explores));
+}
+
+/** The step after `phase` that this change runs, or null when `phase` is its last. */
+export function nextPhase(c: Pick<Change, "type" | "explore">, phase: Phase): Phase | null {
+  const after = PIPELINE.slice(PIPELINE.indexOf(phase) + 1);
+  const runs = changePhases(c);
+  return after.find((p) => runs.includes(p)) ?? null;
+}
+
+/** Steps the change's type skips (a Feature that doesn't explore lists nothing). */
+export const skippedPhases = (c: Pick<Change, "type">): Phase[] => [...presetOf(c.type).skip];
+
+/** Why the change can't be pushed, applied, shipped, archived, synced or followed up on, or "" when it can. */
+export const deliveryRefusal = (c: Pick<Change, "type">): string =>
+  presetOf(c.type).delivers ? "" : "A spike has nothing to deliver; continue it as a feature instead";
+
+/** Problems with a type's acceptance test labels as a whole, reported like red-before-green mismatches. */
+export function typeTestIssues(type: ChangeType, labels: Pick<TestLabel, "expectation">[]): string[] {
+  if (presetOf(type).requireNewTest && !labels.some((l) => l.expectation === "new"))
+    return ["a bugfix needs at least one new test that reproduces the bug"];
+  return [];
+}
+
+// ---------- Human checkpoints ----------
+
 /**
- * Which human checkpoint a change in `awaiting_approval` is stopped at, from where the engine left it:
- * the exploration is done (proposal next), the proposal is done (design next) or the tasks are done (tests next).
+ * Where a change stops for the maintainer: the exploration is ready (before the proposal), the proposal is ready for
+ * review, the spec is ready for approval, a Sync with base left conflicts, or the change stopped as *Needs you*.
  */
-export type Gate = "exploration" | "proposal" | "tasks" | "sync";
-export function gateOf(c: Pick<Change, "status" | "phase"> & { syncConflicts?: string[] }): Gate | null {
-  if (c.status !== "awaiting_approval") return null;
-  if (c.syncConflicts?.length) return "sync";
-  return c.phase === "propose" ? "exploration" : c.phase === "design" ? "proposal" : "tasks";
+export const CHECKPOINT_KINDS = ["exploration", "proposal", "tasks", "sync", "needs_you"] as const;
+export type CheckpointKind = (typeof CHECKPOINT_KINDS)[number];
+/** What closed a checkpoint. */
+export type CheckpointAnswer =
+  | "approved"
+  | "changes_requested"
+  | "resolved"
+  | "resumed"
+  | "rerun"
+  | "review_sent"
+  | "synced"
+  | "paused"
+  | "cancelled"
+  | "superseded";
+
+/** One stop of a change for the maintainer, open until it is answered. */
+export interface Checkpoint {
+  id: string;
+  changeId: string;
+  kind: CheckpointKind;
+  openedAt: number;
+  answeredAt: number | null;
+  answer: CheckpointAnswer | "";
+}
+
+export const CHECKPOINT_LABEL: Record<CheckpointKind, string> = {
+  exploration: "Exploration ready",
+  proposal: "Proposal ready for review",
+  tasks: "Spec ready for approval",
+  sync: "Sync conflicts to resolve",
+  needs_you: "Needs you",
+};
+
+/**
+ * Which human checkpoint a change in `awaiting_approval` is stopped at: its open checkpoint record. *Needs you* isn't
+ * a gate (screens key it off `status === "needs_attention"`).
+ */
+export type Gate = Exclude<CheckpointKind, "needs_you">;
+export function gateOf(c: Pick<Change, "status" | "checkpoint">): Gate | null {
+  if (c.status !== "awaiting_approval" || !c.checkpoint || c.checkpoint.kind === "needs_you") return null;
+  return c.checkpoint.kind;
 }
 
 /**
@@ -114,8 +273,34 @@ export interface ReviewComment {
   body: string;
   /** Review round it was sent with; null while pending. */
   round: number | null;
+  /**
+   * Written in Specloop, or imported from the change's pull request. An import with `file` "" is a review summary
+   * (an overall note); `line` 0 is a comment on a whole file or on a removed line.
+   */
+  source: "specloop" | "github";
+  /** `comment:<id>` (review comment) or `review:<id>` (review summary) on GitHub; "" for Specloop comments. */
+  githubId: string;
+  /** GitHub login of an import's author; "" for Specloop comments. */
+  author: string;
+  /** Sent with the next review round. Specloop comments always are; imports start unselected. */
+  selected: boolean;
+  /** An import the maintainer dismissed: hidden, and never imported again. */
+  dismissed: boolean;
   createdAt: number;
   updatedAt: number;
+}
+
+/** Whether a pending comment goes out with the next Send review. */
+export const sendable = (c: Pick<ReviewComment, "round" | "source" | "selected" | "dismissed">) =>
+  c.round === null && !c.dismissed && (c.source === "specloop" || c.selected);
+
+/** An open issue of a project's GitHub repository, as the New change form lists it. */
+export interface IssueSummary {
+  number: number;
+  title: string;
+  labels: string[];
+  url: string;
+  updatedAt: string;
 }
 
 export const DEFAULT_PIPELINE: PipelineConfig = {
@@ -160,10 +345,16 @@ export interface Project {
   setupCommand: string;
   testCommand: string;
   junitPath: string;
+  /** Quality gates run in Verify; empty = no such gate. */
+  lintCommand: string;
+  typecheckCommand: string;
+  gateModes: Record<GateId, GateMode>;
   extraRepos: string[];
   notes: string;
   pipeline: PipelineConfig | null; // null = use global defaults
   setup: ProjectSetup | null;
+  /** Comment on a change's linked GitHub issue when it starts and when its pull request opens. */
+  issueComments: boolean;
   createdAt: number;
 }
 
@@ -244,6 +435,9 @@ export interface Change {
   syncConflicts: string[];
   /** The change this one follows up on. */
   parentId: string;
+  /** GitHub issue the change was started from (its PR closes it); null when none. */
+  issueNumber: number | null;
+  issueUrl: string;
   /** Cost estimate when the change was created. */
   estimate: CostEstimate | null;
   /** Only in the board list, while running: the agent's latest step. */
@@ -252,6 +446,10 @@ export interface Change {
   delivery: Delivery;
   /** Started with an exploration (and a pause for the human) before the proposal. */
   explore: boolean;
+  /** What kind of work it is; sets the steps it runs (see CHANGE_TYPE_PRESETS). */
+  type: ChangeType;
+  /** The open human checkpoint the change waits at, if any (see gateOf). */
+  checkpoint: Checkpoint | null;
   pipeline: PipelineConfig;
   createdAt: number;
   updatedAt: number;
@@ -295,6 +493,72 @@ export interface TestCaseResult {
   message?: string;
 }
 
+// ---------- Acceptance test labels & quality gates ----------
+
+/** `new`: new behaviour, must fail before implementation. `keeps`: existing behaviour, must pass before it. */
+export const TEST_EXPECTATIONS = ["new", "keeps"] as const;
+export type TestExpectation = (typeof TEST_EXPECTATIONS)[number];
+
+export const TestLabelSchema = z.object({
+  file: z.string().describe("Repo-relative path of the test file"),
+  name: z.string().describe("Test name exactly as the test runner reports it"),
+  capability: z.string().describe("Capability it covers, as named in the change's delta specs"),
+  requirement: z.string().describe("Requirement it covers, as named in the delta spec"),
+  criterion: z.string().describe("The acceptance criterion or scenario it checks"),
+  expectation: z.enum(TEST_EXPECTATIONS).describe("new: new behaviour, fails before implementation; keeps: existing behaviour, passes before implementation"),
+});
+export type TestLabel = z.infer<typeof TestLabelSchema>;
+
+/**
+ * The expectation a test is judged by. Today the label's own; a rule for the whole change (such as its type) can
+ * override it here, for the server's check and the web's view alike.
+ */
+export function effectiveExpectation(label: TestLabel, change: Pick<Change, "id" | "type">): TestExpectation {
+  if (presetOf(change.type).testExpectation === "all-keeps") return "keeps";
+  return label.expectation;
+}
+
+/**
+ * Whether a report entry is the named test: the same name, or the name after a separator (`suite › name`,
+ * `Ns.Class.Method`, `file::name`, `a/b`, `a > b`, `suite name`).
+ */
+export function matchesTestName(reportName: string, name: string): boolean {
+  const r = reportName.trim();
+  const n = name.trim();
+  if (!n) return false;
+  if (r === n) return true;
+  if (!r.endsWith(n)) return false;
+  const before = r.slice(0, r.length - n.length);
+  return [" › ", " > ", ".", "::", "/", " "].some((sep) => before.endsWith(sep));
+}
+
+export const GATES = ["lint", "typecheck"] as const;
+export type GateId = (typeof GATES)[number];
+export type GateMode = "blocking" | "advisory";
+
+export interface GateResult {
+  gate: GateId;
+  command: string;
+  exitCode: number;
+  passed: boolean;
+  durationMs: number;
+  mode: GateMode;
+  /** Why it is advisory, "" when blocking. */
+  reason: string;
+  outputTail: string;
+}
+
+/** One labelled test's red-before-green result. */
+export interface TestCheck {
+  file: string;
+  name: string;
+  expectation: TestExpectation;
+  result: "met" | "mismatch" | "unconfirmed" | "unchecked";
+  /** Judged by its own report entry, by running its file alone, or not at all. */
+  by: "test" | "file" | "none";
+  reason: string;
+}
+
 export interface TestRun {
   id: string;
   changeId: string;
@@ -318,8 +582,17 @@ export interface Decision {
   rationale: string;
   confidence: number;
   override: string;
+  /** When the maintainer reviewed it (marked it reviewed or saved an override); null until then. */
+  reviewedAt: number | null;
   createdAt: number;
 }
+
+/** Below this confidence a decision is worth the maintainer's look. */
+export const LOW_CONFIDENCE = 0.6;
+
+/** A low-confidence decision nobody has overridden or reviewed yet. */
+export const needsReview = (d: Pick<Decision, "confidence" | "override" | "reviewedAt">): boolean =>
+  d.confidence < LOW_CONFIDENCE && !d.override.trim() && d.reviewedAt === null;
 
 export interface ChangedFile {
   path: string;
@@ -344,6 +617,115 @@ export interface ChangeDetail {
   /** The change this one follows up on, and the changes that follow up on this one. */
   parent: ChangeLink | null;
   followUps: ChangeLink[];
+  /** Labels of the locked acceptance tests. */
+  testLabels: TestLabel[];
+  /** Whether each gate passed before the change (a missing key: no baseline for it). */
+  gateBaseline: { lint?: boolean; typecheck?: boolean };
+  /** The change's checkpoints, open and closed, oldest first. */
+  checkpoints: Checkpoint[];
+}
+
+// ---------- Inbox ----------
+
+/** `pr_comment`: new comments imported from a change's pull request, not yet selected or dismissed. */
+export const INBOX_ITEM_KINDS = ["checkpoint", "decision", "pr_comment"] as const;
+export type InboxItemKind = (typeof INBOX_ITEM_KINDS)[number];
+
+export interface InboxItemBase {
+  /** `<kind>:<source id>`, stable across polls. */
+  id: string;
+  changeId: string;
+  changeTitle: string;
+  projectId: string;
+  projectName: string;
+  title: string;
+  detail: string;
+  /** When it started waiting. */
+  since: number;
+}
+
+/** One thing waiting on the maintainer. New kinds add a variant; clients show unknown ones with Open only. */
+export type InboxItem =
+  | (InboxItemBase & { kind: "checkpoint"; checkpoint: Checkpoint })
+  | (InboxItemBase & { kind: "decision"; decision: Decision })
+  // One item per change, the count of new unsent pull request comments.
+  | (InboxItemBase & { kind: "pr_comment"; count: number });
+
+export interface Inbox {
+  items: InboxItem[];
+  /** Items across every project, whatever the filter. */
+  count: number;
+}
+
+// ---------- Insights ----------
+
+/** Period filters of the Insights page: the last 7, 30 or 90 days, or all time. */
+export const INSIGHT_PERIODS = ["7", "30", "90", "all"] as const;
+export type InsightPeriod = (typeof INSIGHT_PERIODS)[number];
+
+export interface InsightsFilters {
+  projectId: string | "all";
+  type: ChangeType | "all";
+  period: InsightPeriod;
+}
+
+/** Everything the Insights page shows for one filter set, computed on the server. */
+export interface Insights {
+  filters: InsightsFilters;
+  /** Start of the period window; null for all time. */
+  from: number | null;
+  now: number;
+  /** No phase run in the filters started in the period. */
+  empty: boolean;
+  totals: {
+    finished: number;
+    shipped: number;
+    cancelled: number;
+    costUsd: number;
+    tokensIn: number;
+    tokensOut: number;
+    medianCostUsd: number | null;
+    medianDurationMs: number | null;
+    /** Runs in the period that reported tokens but no cost (Codex). */
+    unpricedRuns: number;
+    /** Finished changes in the period with at least one unpriced run: their cost is understated. */
+    partlyPricedChanges: number;
+  };
+  costByWeek: { weekStart: number; costUsd: number }[];
+  costByStep: { phase: AgentPhase; costUsd: number; runs: number; share: number }[];
+  agents: {
+    phase: AgentPhase;
+    agent: AgentKind;
+    model: string;
+    runs: number;
+    successRate: number | null;
+    medianCostUsd: number | null;
+    medianTokens: number | null;
+    escalationRate: number | null;
+    changes: number;
+  }[];
+  roundsToGreen: { buckets: { label: "1" | "2" | "3" | "4" | "5+" | "not green"; changes: number }[] };
+  checkpoints: {
+    activeChanges: number;
+    kinds: {
+      kind: CheckpointKind | "total";
+      stops: number;
+      changesShare: number | null;
+      perChange: number | null;
+      medianWaitMs: number | null;
+      open: number;
+      longestOpenMs: number | null;
+    }[];
+  };
+  estimates: {
+    below: number;
+    within: number;
+    above: number;
+    withoutEstimate: number;
+    medianRatio: number | null;
+    points: { changeId: string; title: string; low: number; high: number; actual: number; partlyPriced: boolean }[];
+  };
+  flakyTests: { projectId: string; projectName: string; name: string; flaky: number; verifications: number; changes: number; lastAt: number }[];
 }
 
 export type ChangeLink = Pick<Change, "id" | "title" | "status" | "delivery" | "branch">;
@@ -360,6 +742,58 @@ export interface Capability {
   path: string;
   purpose: string;
   requirements: string[];
+}
+
+// ---------- Spec traceability ----------
+
+/** What a change's delta spec did to a requirement. */
+export type TraceOp = "added" | "modified" | "renamed";
+
+/** A change behind a requirement. */
+export interface TraceChange extends ChangeLink {
+  op: TraceOp;
+  prUrl: string;
+  prState: PrState;
+  createdAt: number;
+}
+
+/** A labelled test's latest result in the change that labelled it. */
+export type TraceResult = "passed" | "failed" | "flaky" | "skipped" | "missing" | "not_run";
+
+/** An acceptance test labelled with one of a requirement's criteria. */
+export interface TraceTest {
+  changeId: string;
+  changeTitle: string;
+  label: TestLabel;
+  result: TraceResult;
+  /** No per-test report: the result is the whole suite's. */
+  bySuite: boolean;
+  runAt: number | null;
+}
+
+/** One requirement of a capability with the changes and tests behind it. */
+export interface RequirementTrace {
+  name: string;
+  /** The requirement's markdown (description and scenarios), without its heading. */
+  text: string;
+  /** Newest first; empty when the requirement was added outside Specloop. */
+  changes: TraceChange[];
+  tests: TraceTest[];
+}
+
+export interface CapabilityTrace {
+  path: string;
+  purpose: string;
+  local: boolean;
+  requirements: RequirementTrace[];
+}
+
+/** A project's capabilities for the Specs page; `error` says why they couldn't be read ("" when fine). */
+export interface ProjectSpecs {
+  project: Pick<Project, "id" | "name" | "baseBranch">;
+  local: boolean;
+  capabilities: Capability[];
+  error: string;
 }
 
 /** A non-blocking issue from a change's last review, offered to its follow-ups. */
@@ -437,6 +871,12 @@ export const TestsOutput = z.object({
   testCommand: z.string().describe("Shell command that runs the full test suite from the repo root"),
   junitPath: z.string().describe("Repo-relative JUnit XML report path the command writes, or empty string"),
   coverage: z.array(z.object({ criterion: z.string(), tests: z.array(z.string()) })),
+  tests: z
+    .array(TestLabelSchema)
+    .describe("One label per test you wrote: its file, its name exactly as the test runner reports it, what it covers and whether it is new or kept behaviour"),
+  fileCommand: z
+    .string()
+    .describe("Shell command that runs only the given test files, with {files} standing for their space-separated repo-relative paths, writing the same report as testCommand; empty string if the stack cannot run single files"),
   decisions: z.array(DecisionOut),
 });
 
@@ -469,9 +909,6 @@ export const PHASE_OUTPUT = {
   implement: ImplementOutput,
   review: ReviewOutput,
 } as const;
-
-/** The phases a change goes through: `explore` only when it was created with it. */
-export const changePhases = (c: Pick<Change, "explore">): Phase[] => (c.explore ? [...PIPELINE] : PIPELINE.filter((p) => p !== "explore"));
 
 export type PhaseOutput<P extends AgentPhase> = z.infer<(typeof PHASE_OUTPUT)[P]>;
 

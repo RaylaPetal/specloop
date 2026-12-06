@@ -15,7 +15,8 @@ const { seedDemo, DEMO_PIPELINE: DEMO_GATED } = await import("../src/demo.js");
 const DEMO_PIPELINE = { ...DEMO_GATED, loop: { ...DEMO_GATED.loop, proposalGate: false } };
 const { git } = await import("../src/shell.js");
 const { api } = await import("../src/api.js");
-const { SETUP_BRANCH } = await import("../src/setup.js");
+const { SETUP_BRANCH, startSetup } = await import("../src/setup.js");
+const { detectProject } = await import("../src/detect.js");
 
 const root = process.env.SPECLOOP_DATA;
 
@@ -75,6 +76,7 @@ describe("project setup", () => {
     expect(p.setup!.status).toBe("ready");
     expect(p.setup!.stack).toEqual(["Node (npm)"]);
     expect(p.setupCommand).toBe("npm install");
+    expect(steps.detect.detail).toContain("no lint/typecheck found");
     expect(steps.openspec.status).toBe("done");
     expect(steps.pr.status).toBe("done");
     expect(p.setup!.prUrl).toBe("https://github.com/acme/demo/pull/1");
@@ -99,4 +101,57 @@ describe("project setup", () => {
     expect(events).toContain(`Merged ${SETUP_BRANCH} (OpenSpec setup) into this branch`);
     expect(events).not.toContain("Initialized OpenSpec in this branch");
   }, 120_000);
+
+  it("keeps a hand-set lint command and fills a detected typecheck command", async () => {
+    const store = new Store(openDb(":memory:"));
+    const repo = join(root, "ts-repo");
+    mkdirSync(repo, { recursive: true });
+    writeFileSync(join(repo, "package.json"), JSON.stringify({ name: "ts", devDependencies: { eslint: "9", typescript: "5" } }));
+    writeFileSync(join(repo, "tsconfig.json"), "{}\n");
+    await git(repo, ["init", "-q", "-b", "main"]);
+    await git(repo, ["add", "-A"]);
+    await git(repo, ["-c", "user.name=t", "-c", "user.email=t@localhost", "commit", "-q", "-m", "init"]);
+    const p = store.createProject({ name: "ts", repoPath: repo, baseBranch: "main", setupCommand: "", testCommand: "", junitPath: "", extraRepos: [], notes: "", pipeline: null, lintCommand: "make lint" });
+    startSetup(store, p.id);
+    await until(() => store.getProject(p.id)!.setup?.status !== "running");
+    const after = store.getProject(p.id)!;
+    expect(after.lintCommand).toBe("make lint");
+    expect(after.typecheckCommand).toBe("npx tsc --noEmit");
+    const detail = after.setup!.steps.find((s) => s.id === "detect")!.detail;
+    expect(detail).toContain("lint: make lint");
+    expect(detail).toContain("typecheck: npx tsc --noEmit");
+  }, 120_000);
+});
+
+describe("gate detection", () => {
+  const repo = (name: string, files: Record<string, string>) => {
+    const dir = join(root, "detect", name);
+    mkdirSync(dir, { recursive: true });
+    for (const [f, c] of Object.entries(files)) writeFileSync(join(dir, f), c);
+    return dir;
+  };
+
+  it("uses lint and typecheck scripts", async () => {
+    const d = await detectProject(repo("scripts", { "package.json": JSON.stringify({ scripts: { lint: "eslint .", typecheck: "tsc" } }), "pnpm-lock.yaml": "" }));
+    expect(d.lintCommand).toBe("pnpm run lint");
+    expect(d.typecheckCommand).toBe("pnpm run typecheck");
+  });
+
+  it("runs tsc when TypeScript and a tsconfig.json are there without a script", async () => {
+    const d = await detectProject(repo("tsc", { "package.json": JSON.stringify({ devDependencies: { typescript: "5" } }), "tsconfig.json": "{}", "pnpm-lock.yaml": "" }));
+    expect(d.typecheckCommand).toBe("pnpm exec tsc --noEmit");
+    expect(d.lintCommand).toBe("");
+  });
+
+  it("finds Ruff and mypy in pyproject.toml under uv", async () => {
+    const d = await detectProject(repo("py", { "pyproject.toml": "[project]\nname = 'x'\n\n[tool.ruff]\nline-length = 100\n\n[tool.mypy]\nstrict = true\n", "uv.lock": "" }));
+    expect(d.lintCommand).toBe("uv run ruff check .");
+    expect(d.typecheckCommand).toBe("uv run mypy .");
+  });
+
+  it("finds nothing in an empty repo", async () => {
+    const d = await detectProject(repo("empty", { "README.md": "hi" }));
+    expect(d.lintCommand).toBe("");
+    expect(d.typecheckCommand).toBe("");
+  });
 });

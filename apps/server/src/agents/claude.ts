@@ -72,7 +72,7 @@ export const claudeAdapter: AgentAdapter = {
     const abortController = new AbortController();
     req.signal.addEventListener("abort", () => abortController.abort(), { once: true });
 
-    const tools = await sessionTools(req.cwd, req.phase);
+    const tools = await sessionTools(req.cwd, req.phase, req.docs);
     const q = query({
       prompt: req.prompt,
       options: {

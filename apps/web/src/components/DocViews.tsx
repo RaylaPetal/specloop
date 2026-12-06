@@ -4,7 +4,7 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { marked } from "marked";
 import { html as diffHtml } from "diff2html";
 import "diff2html/bundles/css/diff2html.min.css";
-import { PHASE_LABEL, type Change, type Decision, type Phase, type PhaseRun, type ReviewComment } from "@specloop/shared";
+import { LOW_CONFIDENCE, needsReview, PHASE_LABEL, type Change, type Decision, type Phase, type PhaseRun, type ReviewComment } from "@specloop/shared";
 import { ExternalLink, MessageSquare } from "lucide-react";
 import { api } from "../api";
 import { useOpenInEditor } from "./OpenButton";
@@ -132,7 +132,7 @@ export function DiffView({ changeId, runs, change }: { changeId: string; runs: P
   const done = files.filter((f) => reviewed.has(f.path)).length;
 
   // ---- line comments: only on the whole change in the unified view, where line numbers are the current code's.
-  const comments = useComments(changeId);
+  const comments = useComments(changeId, change?.prUrl ?? "");
   const canComment = !!change && !run && !split && change.delivery !== "shipped";
   const diffRef = useRef<HTMLDivElement>(null);
   const [index, setIndex] = useState<DiffIndex | null>(null);
@@ -143,11 +143,18 @@ export function DiffView({ changeId, runs, change }: { changeId: string; runs: P
     setIndex(diffRef.current && canComment ? indexDiff(diffRef.current, shownFiles) : null);
   }, [html, canComment, shownFiles]);
 
-  // Pending comments placed on their line (or the nearest one that reads the same), and those whose line is gone.
+  // Unsent comments (GitHub ones too, selected or not) placed on their line (or the nearest one that reads the same),
+  // and those whose line is gone. Comments on a whole file or a removed line (line 0) are listed under the review bar;
+  // review summaries (no file) are shown there too, never in the diff.
   const { threads, lost } = useMemo(() => {
     const threads = new Map<string, { file: string; line: number; items: (ReviewComment & { outdated: boolean })[] }>();
     const lost: ReviewComment[] = [];
-    for (const c of comments.pending) {
+    for (const c of comments.open) {
+      if (!c.file) continue;
+      if (c.line === 0) {
+        lost.push(c);
+        continue;
+      }
       const at = anchorOf(c, index?.lines.get(c.file));
       if (!at) {
         // Comments on files not shown right now aren't lost, just elsewhere.
@@ -163,12 +170,12 @@ export function DiffView({ changeId, runs, change }: { changeId: string; runs: P
       if (!threads.has(k)) threads.set(k, { file: draft.file, line: draft.line, items: [] });
     }
     return { threads, lost };
-  }, [comments.pending, index, draft, files]);
+  }, [comments.open, index, draft, files]);
   const perFile = useMemo(() => {
     const m = new Map<string, number>();
-    for (const c of comments.pending) m.set(c.file, (m.get(c.file) ?? 0) + 1);
+    for (const c of comments.open) if (c.file) m.set(c.file, (m.get(c.file) ?? 0) + 1);
     return m;
-  }, [comments.pending]);
+  }, [comments.open]);
 
   // One table row under each commented line, for its thread to render into.
   const slots = useRef(new Map<string, HTMLElement>());
@@ -255,7 +262,7 @@ export function DiffView({ changeId, runs, change }: { changeId: string; runs: P
                   {dir && <span className="block truncate text-[11px] text-ink-faint">{dir}</span>}
                 </button>
                 {perFile.get(f.path) ? (
-                  <span className="flex shrink-0 items-center gap-0.5 text-[11px] text-draft" title={`${perFile.get(f.path)} pending comment(s)`}>
+                  <span className="flex shrink-0 items-center gap-0.5 text-[11px] text-draft" title={`${perFile.get(f.path)} unsent comment(s), GitHub ones included`}>
                     <MessageSquare size={11} aria-hidden />
                     {perFile.get(f.path)}
                   </span>
@@ -342,6 +349,14 @@ export function Decisions({ decisions, changeId }: { decisions: Decision[]; chan
     onSuccess: () => {
       setEditing(null);
       void qc.invalidateQueries({ queryKey: ["change", changeId] });
+      void qc.invalidateQueries({ queryKey: ["inbox"] });
+    },
+  });
+  const review = useMutation({
+    mutationFn: (id: string) => api.markReviewed(id),
+    onSettled: () => {
+      void qc.invalidateQueries({ queryKey: ["change", changeId] });
+      void qc.invalidateQueries({ queryKey: ["inbox"] });
     },
   });
   if (!decisions.length) return <Empty title="No judgement calls recorded">When an agent resolves an ambiguity on its own, it lands here with its evidence.</Empty>;
@@ -349,13 +364,20 @@ export function Decisions({ decisions, changeId }: { decisions: Decision[]; chan
   return (
     <ol className="space-y-3">
       {sorted.map((d) => {
-        const low = d.confidence < 0.6;
+        const low = d.confidence < LOW_CONFIDENCE;
         return (
-          <li key={d.id} className={cn("rounded-lg border bg-card px-4 py-3", d.override ? "border-draft/40" : low ? "border-wait/50" : "border-rule")}>
+          <li key={d.id} className={cn("rounded-lg border bg-card px-4 py-3", d.override ? "border-draft/40" : needsReview(d) ? "border-wait/50" : "border-rule")}>
             <div className="flex items-start gap-3">
               <Confidence value={d.confidence} />
               <div className="min-w-0 flex-1">
-                <p className="font-medium">{d.question}</p>
+                <p className="font-medium">
+                  {d.question}
+                  {low && d.reviewedAt !== null && (
+                    <span className="ml-2 rounded-full bg-pass-soft px-1.5 py-px align-middle text-[11px] font-medium text-pass-ink" title={`Reviewed ${new Date(d.reviewedAt).toLocaleString()}`}>
+                      Reviewed
+                    </span>
+                  )}
+                </p>
                 <p className={cn("mt-1", d.override && "text-ink-faint line-through")}>{d.decision}</p>
                 <p className="mt-1 text-sm text-ink-soft">{d.rationale}</p>
                 {d.override && <p className="mt-2 text-sm"><span className="font-medium text-draft">Your call:</span> {d.override}</p>}
@@ -369,9 +391,16 @@ export function Decisions({ decisions, changeId }: { decisions: Decision[]; chan
                     <p className="text-xs text-ink-faint">Overrides apply to every phase that runs after this. Use "Rerun from" to apply them to work already done.</p>
                   </div>
                 ) : (
-                  <button className="mt-2 text-sm text-draft hover:underline" onClick={() => (setEditing(d.id), setText(d.override))}>
-                    {d.override ? "Edit override" : "Override"}
-                  </button>
+                  <div className="mt-2 flex gap-4">
+                    <button className="text-sm text-draft hover:underline" onClick={() => (setEditing(d.id), setText(d.override))}>
+                      {d.override ? "Edit override" : "Override"}
+                    </button>
+                    {needsReview(d) && (
+                      <button className="text-sm text-draft hover:underline disabled:opacity-50" onClick={() => review.mutate(d.id)} disabled={review.isPending} title="Keep the agent's call and take it out of the inbox">
+                        Mark reviewed
+                      </button>
+                    )}
+                  </div>
                 )}
               </div>
               <span className="shrink-0 text-xs text-ink-faint">{PHASE_LABEL[d.phase as Phase]}</span>
@@ -385,7 +414,7 @@ export function Decisions({ decisions, changeId }: { decisions: Decision[]; chan
 
 function Confidence({ value }: { value: number }) {
   const pct = Math.round(value * 100);
-  const color = value < 0.6 ? "var(--color-wait)" : "var(--color-pass)";
+  const color = value < LOW_CONFIDENCE ? "var(--color-wait)" : "var(--color-pass)";
   const c = 2 * Math.PI * 14;
   return (
     <svg width="38" height="38" viewBox="0 0 38 38" className="shrink-0" role="img" aria-label={`Confidence ${pct}%`}>

@@ -1,8 +1,8 @@
 import { Link, Outlet } from "@tanstack/react-router";
 import { useQuery } from "@tanstack/react-query";
-import { Bell, BellOff, FolderGit2, LayoutGrid, SlidersHorizontal } from "lucide-react";
+import { Bell, BellOff, BookOpen, ChartColumn, FolderGit2, Inbox, LayoutGrid, SlidersHorizontal } from "lucide-react";
 import { api } from "../api";
-import { useChangeNotifications } from "../notifications";
+import { useChangeNotifications, useInbox } from "../notifications";
 import { AGENT_LABEL } from "./status";
 import { ThemeSelect } from "./ThemeSelect";
 import { GlobalKeys } from "./Keys";
@@ -18,7 +18,10 @@ function Mark() {
 }
 
 const NAV = [
+  { to: "/inbox", label: "Inbox", Icon: Inbox },
   { to: "/", label: "Changes", Icon: LayoutGrid },
+  { to: "/insights", label: "Insights", Icon: ChartColumn },
+  { to: "/specs", label: "Specs", Icon: BookOpen },
   { to: "/projects", label: "Projects", Icon: FolderGit2 },
   { to: "/settings", label: "Settings", Icon: SlidersHorizontal },
 ] as const;
@@ -26,6 +29,7 @@ const NAV = [
 export function Shell() {
   const { data: agents } = useQuery({ queryKey: ["agents"], queryFn: api.agents, staleTime: 60_000 });
   const notify = useChangeNotifications();
+  const inboxCount = useInbox().data?.count ?? 0;
   return (
     <div className="flex h-full flex-col md:flex-row">
       <aside className="flex shrink-0 items-center gap-4 border-b border-rule bg-sheet px-3 py-2 md:w-52 md:flex-col md:items-stretch md:gap-0 md:border-b-0 md:border-r md:py-4">
@@ -42,6 +46,11 @@ export function Shell() {
               className="flex items-center gap-2.5 rounded-md px-2 py-1.5 text-sm text-ink-soft hover:bg-rule/50 hover:text-ink [&.active]:bg-draft-soft [&.active]:font-medium [&.active]:text-draft"
             >
               <Icon size={16} /> <span className="hidden sm:inline">{label}</span>
+              {to === "/inbox" && inboxCount > 0 && (
+                <span className="ml-auto rounded-full bg-wait-soft px-1.5 py-px text-[11px] font-medium tabular-nums text-wait-ink" title={`${inboxCount} waiting on you`}>
+                  {inboxCount}
+                </span>
+              )}
             </Link>
           ))}
         </nav>

@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -114,13 +114,35 @@ describe("shipping a finished change", () => {
   }, 90_000);
 });
 
-/** A stand-in `gh` whose `pr view` prints the state written to a file. */
-const ghState = join(process.env.SPECLOOP_DATA!, "gh-state");
-const ghBin = join(process.env.SPECLOOP_DATA!, "bin");
+/**
+ * A stand-in `gh`: `pr view` prints the state written to a file; the pull request comment calls (`api`, `api graphql`,
+ * `pr view --json reviews`) print theirs. Every call is logged; with a `gh-fail` file it prints that and exits 1.
+ */
+const ghDir = process.env.SPECLOOP_DATA!;
+const ghState = join(ghDir, "gh-state");
+const ghLog = join(ghDir, "gh-calls.log");
+const ghFail = join(ghDir, "gh-fail");
+const ghBin = join(ghDir, "bin");
 mkdirSync(ghBin, { recursive: true });
-writeFileSync(join(ghBin, "gh"), `#!/bin/sh\ncat "${ghState}"\n`);
+writeFileSync(
+  join(ghBin, "gh"),
+  `#!/bin/sh
+echo "$*" >> "${ghLog}"
+if [ -f "${ghFail}" ]; then cat "${ghFail}" >&2; exit 1; fi
+case "$1 $2" in
+  "api graphql") cat "${ghDir}/gh-graphql" 2>/dev/null ;;
+  api*) cat "${ghDir}/gh-api-comments" 2>/dev/null ;;
+  *) case "$*" in
+       *"--json reviews"*) cat "${ghDir}/gh-reviews" 2>/dev/null ;;
+       *) cat "${ghState}" ;;
+     esac ;;
+esac
+exit 0
+`,
+);
 chmodSync(join(ghBin, "gh"), 0o755);
 process.env.PATH = `${ghBin}:${process.env.PATH}`;
+const ghCalls = () => (existsSync(ghLog) ? readFileSync(ghLog, "utf8").trim().split("\n").filter(Boolean) : []);
 
 describe("delivery watcher", () => {
   async function applied(name: string) {
@@ -184,6 +206,84 @@ describe("delivery watcher", () => {
     engine.unship(change.id);
     writeFileSync(ghState, "MERGED\n");
     expect(await new DeliveryWatcher(store, engine).check(change.id, true)).toBe("skipped");
+  }, 90_000);
+});
+
+describe("pull request comments", () => {
+  const PR = "https://github.com/o/r/pull/9";
+  function answerComments() {
+    writeFileSync(
+      join(ghDir, "gh-api-comments"),
+      [
+        { id: 11, path: "src/slugify.js", line: 1, original_line: 1, side: "RIGHT", subject_type: "line", body: "Trim first", diff_hunk: "@@ -0,0 +1 @@\n+export function slugify", user: "ana", created_at: "2026-11-02T10:00:00Z" },
+        { id: 12, path: "src/slugify.js", line: 2, original_line: 2, side: "RIGHT", subject_type: "line", body: "Resolved", diff_hunk: "@@\n+x", user: "bo", created_at: "2026-11-02T10:01:00Z" },
+      ]
+        .map((r) => JSON.stringify(r))
+        .join("\n"),
+    );
+    writeFileSync(
+      join(ghDir, "gh-graphql"),
+      JSON.stringify({ data: { repository: { pullRequest: { reviewThreads: { nodes: [{ isResolved: true, comments: { nodes: [{ databaseId: 12 }] } }] } } } } }),
+    );
+    writeFileSync(join(ghDir, "gh-reviews"), JSON.stringify({ id: "PRR_1", author: "ana", body: "Please add tests for empty input", state: "COMMENTED", submittedAt: "2026-11-02T11:00:00Z" }));
+  }
+
+  it("imports the comments of a done change's open PR", async () => {
+    const { store, engine, dir } = setup("comments");
+    const project = await seedDemo(store, dir);
+    const change = await runToDone(store, engine, project.id);
+    store.updateChange(change.id, { prUrl: PR, prState: "open" });
+    answerComments();
+    const watcher = new DeliveryWatcher(store, engine);
+    expect(await watcher.checkComments(change.id, true)).toBe(2);
+    expect(store.listComments(change.id).map((c) => [c.githubId, c.file, c.line, c.selected])).toEqual([
+      ["comment:11", "src/slugify.js", 1, false],
+      ["review:PRR_1", "", 0, false],
+    ]);
+    expect(store.listEvents(change.id).some((e) => e.title === "2 new comments from the pull request")).toBe(true);
+    expect(watcher.commentsStatus(change.id)).toMatchObject({ checkedAt: expect.any(Number), problem: "" });
+    // Throttled without force; nothing new with it.
+    expect(await watcher.checkComments(change.id)).toBe(0);
+    expect(await watcher.checkComments(change.id, true)).toBe(0);
+    expect(store.listComments(change.id)).toHaveLength(2);
+    expect(store.getChange(change.id)!.status).toBe("done");
+  }, 90_000);
+
+  it("leaves shipped changes and closed PRs alone", async () => {
+    const { store, engine, dir } = setup("comments-off");
+    const project = await seedDemo(store, dir);
+    const shipped = await runToDone(store, engine, project.id, "Shipped one");
+    const closed = await runToDone(store, engine, project.id, "Closed one");
+    store.updateChange(shipped.id, { prUrl: PR, prState: "merged", shippedAt: Date.now() });
+    store.updateChange(closed.id, { prUrl: PR, prState: "closed" });
+    answerComments();
+    rmSync(ghLog, { force: true });
+    const watcher = new DeliveryWatcher(store, engine);
+    await watcher.checkAll();
+    expect(await watcher.checkComments(shipped.id, true)).toBe(0);
+    expect(await watcher.checkComments(closed.id, true)).toBe(0);
+    expect(ghCalls()).toEqual([]);
+    expect(store.listComments(shipped.id)).toEqual([]);
+  }, 90_000);
+
+  it("logs a logged-out gh once and leaves the change as it is", async () => {
+    const { store, engine, dir } = setup("comments-gh");
+    const project = await seedDemo(store, dir);
+    const change = await runToDone(store, engine, project.id);
+    store.updateChange(change.id, { prUrl: PR, prState: "open" });
+    writeFileSync(ghFail, "not logged in\n");
+    try {
+      const watcher = new DeliveryWatcher(store, engine);
+      expect(await watcher.checkComments(change.id, true)).toBe(0);
+      expect(await watcher.checkComments(change.id, true)).toBe(0);
+      const warnings = store.listEvents(change.id).filter((e) => e.title === "Couldn't read the pull request's comments");
+      expect(warnings).toHaveLength(1);
+      expect(warnings[0].body).toMatch(/^GitHub CLI is not logged in/);
+      expect(watcher.commentsStatus(change.id).problem).toMatch(/gh auth login/);
+      expect(store.getChange(change.id)).toMatchObject({ status: "done", prState: "open", delivery: "pr" });
+    } finally {
+      rmSync(ghFail, { force: true });
+    }
   }, 90_000);
 });
 

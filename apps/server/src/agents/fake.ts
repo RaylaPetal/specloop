@@ -129,6 +129,51 @@ const TASKS = `## 1. Slugify
 - [ ] 1.2 Support maxLength (verify: truncation test passes)
 `;
 
+/** One label per test in TESTS: all new behaviour, so the file fails before implementation (src/slugify.js is missing). */
+const label = (name: string, requirement: string, criterion: string) => ({
+  file: "test/slugify.test.js",
+  name,
+  capability: "slugify",
+  requirement,
+  criterion,
+  expectation: "new" as const,
+});
+const LABELS = [
+  label("lowercases and joins words with single dashes", "URL-safe slugs", "lowercase + dashes"),
+  label("strips accents", "URL-safe slugs", "strip accents"),
+  label("collapses repeated separators", "URL-safe slugs", "collapse separators"),
+  label("trims leading and trailing separators", "URL-safe slugs", "trim separators"),
+  label("respects maxLength without trailing dash", "Maximum length", "no trailing dash after truncation"),
+];
+
+/** Refactors and upgrades: a test pinning what the demo repo does today, so it passes before and after. */
+const KEEPS_TESTS = `import { test } from "node:test";
+import assert from "node:assert/strict";
+import * as index from "../src/index.js";
+
+test("the index module loads", () => {
+  assert.equal(typeof index, "object");
+});
+`;
+const KEEPS_LABELS = [
+  { file: "test/index.test.js", name: "the index module loads", capability: "", requirement: "", criterion: "src/index.js still loads", expectation: "keeps" as const },
+];
+
+const UPGRADE_PROPOSAL = `## Why
+The demo pins an old test runner setup; Node's built-in runner now covers it.
+
+## What Changes
+- Bump the Node.js engine from 18 to 22 in package.json.
+- Breaking changes found: none that affect this repo (checked the Node 20 and 22 changelogs).
+
+## Capabilities
+### New Capabilities
+### Modified Capabilities
+
+## Impact
+- package.json only.
+`;
+
 const decision = (question: string, d: string, rationale: string, confidence: number) => ({
   question,
   decision: d,
@@ -149,6 +194,9 @@ export const fakeAdapter: AgentAdapter = {
       onEvent({ kind, title, body });
     };
     const dir = meta.changeDir;
+    const type = meta.changeType;
+    // Refactors and upgrades keep behaviour: their tests pass before the change and their first attempt is right.
+    const keeps = type === "refactor" || type === "upgrade";
     let output: unknown;
 
     switch (req.phase) {
@@ -174,7 +222,7 @@ export const fakeAdapter: AgentAdapter = {
         await step("tool", "Glob", "**/*.js");
         await step("tool", "Read", "package.json");
         await step("thinking", "Thinking", "No existing slug helper. README promises URL-safe slugs; the CLI calls a missing util.");
-        await put(cwd, `${dir}/proposal.md`, PROPOSAL);
+        await put(cwd, `${dir}/proposal.md`, type === "upgrade" ? UPGRADE_PROPOSAL : PROPOSAL);
         await step("file", "Write", `${dir}/proposal.md`);
         output = {
           summary: "Add a slugify utility for URL-safe identifiers.",
@@ -187,8 +235,10 @@ export const fakeAdapter: AgentAdapter = {
         break;
       case "design":
         await step("tool", "Read", `${dir}/proposal.md`);
-        await put(cwd, `${dir}/specs/slugify/spec.md`, SPEC);
-        await step("file", "Write", `${dir}/specs/slugify/spec.md`);
+        if (type !== "refactor") {
+          await put(cwd, `${dir}/specs/slugify/spec.md`, SPEC);
+          await step("file", "Write", `${dir}/specs/slugify/spec.md`);
+        }
         await put(cwd, `${dir}/design.md`, `## Context\nNo slug helper exists; see proposal.md.\n\n## Decisions\nNFKD normalize → strip combining marks → lowercase → collapse non-alphanumerics to \`-\` → trim → cap length. Pure function, no dependencies.\n`);
         await step("file", "Write", `${dir}/design.md`);
         output = {
@@ -197,6 +247,11 @@ export const fakeAdapter: AgentAdapter = {
         };
         break;
       case "tasks":
+        // A bugfix has no design step: its tasks step writes the delta spec.
+        if (type === "bugfix") {
+          await put(cwd, `${dir}/specs/slugify/spec.md`, SPEC);
+          await step("file", "Write", `${dir}/specs/slugify/spec.md`);
+        }
         await put(cwd, `${dir}/tasks.md`, TASKS);
         await step("file", "Write", `${dir}/tasks.md`);
         output = {
@@ -209,18 +264,29 @@ export const fakeAdapter: AgentAdapter = {
         break;
       case "tests":
         await step("tool", "Read", `${dir}/tasks.md`);
-        await put(cwd, "test/slugify.test.js", TESTS);
-        await step("file", "Write", "test/slugify.test.js");
+        await put(cwd, keeps ? "test/index.test.js" : "test/slugify.test.js", keeps ? KEEPS_TESTS : TESTS);
+        await step("file", "Write", keeps ? "test/index.test.js" : "test/slugify.test.js");
         output = {
-          testFiles: ["test/slugify.test.js"],
+          testFiles: [keeps ? "test/index.test.js" : "test/slugify.test.js"],
           testCommand:
             "node --test --test-reporter=junit --test-reporter-destination=junit.xml --test-reporter=spec --test-reporter-destination=stdout 'test/**/*.test.js'",
           junitPath: "junit.xml",
           coverage: [{ criterion: "collapse separators", tests: ["collapses repeated separators"] }],
+          tests: keeps ? KEEPS_LABELS : LABELS,
+          fileCommand: "node --test --test-reporter=junit --test-reporter-destination=junit.xml {files}",
           decisions: [],
         };
         break;
       case "implement": {
+        if (keeps) {
+          await step("tool", "Read", "test/index.test.js");
+          await put(cwd, "src/index.js", `// Entry point of the demo library.\nexport {};\n`);
+          await step("file", "Edit", "src/index.js");
+          await put(cwd, `${dir}/tasks.md`, TASKS.replace(/- \[ \]/g, "- [x]"));
+          await step("file", "Edit", `${dir}/tasks.md`);
+          output = { summary: `Implementation attempt ${meta.iteration}`, filesChanged: ["src/index.js"], tasksCompleted: ["1.1", "1.2"], decisions: [] };
+          break;
+        }
         await step("tool", "Read", "test/slugify.test.js");
         if (meta.iteration === 1) {
           await put(cwd, "src/slugify.js", BUGGY);

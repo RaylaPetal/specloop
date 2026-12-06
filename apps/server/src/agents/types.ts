@@ -1,4 +1,4 @@
-import type { AgentConfig, AgentPhase, EventKind } from "@specloop/shared";
+import type { AgentConfig, AgentPhase, ChangeType, EventKind } from "@specloop/shared";
 
 export interface AgentEventIn {
   kind: EventKind;
@@ -19,11 +19,13 @@ export interface AgentRunRequest {
   config: AgentConfig;
   /** Continue this agent session (same agent and model) instead of starting fresh. */
   resumeSessionId?: string;
+  /** Give the session library docs (Context7, when installed). */
+  docs: boolean;
   /** Reviewer runs read-only. */
   readOnly: boolean;
   signal: AbortSignal;
   /** Context for the fake adapter / logging. */
-  meta: { changeSlug: string; iteration: number; changeDir: string };
+  meta: { changeSlug: string; iteration: number; changeDir: string; changeType: ChangeType };
   onEvent: (e: AgentEventIn) => void;
 }
 

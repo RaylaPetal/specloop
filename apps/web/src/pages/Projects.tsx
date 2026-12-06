@@ -1,14 +1,14 @@
 import { useState } from "react";
+import { Link } from "@tanstack/react-router";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import type { PipelineConfig, Project } from "@specloop/shared";
-import { marked } from "marked";
+import { GATES, type GateMode, type PipelineConfig, type Project } from "@specloop/shared";
 import { BookOpen, ChevronDown, ExternalLink, Loader2, Pencil, Plus, RotateCcw } from "lucide-react";
 import { api, type ProjectInput } from "../api";
 import { OpenButton } from "../components/OpenButton";
 import { PipelineEditor } from "../components/PipelineEditor";
 import { selectProject } from "../selectedProject";
 import { DemoButton, SetupProgress } from "../components/Setup";
-import { Button, cn, Dialog, Empty, Field, Input, Textarea } from "../components/ui";
+import { Button, cn, Dialog, Empty, Field, Input, Select, Textarea } from "../components/ui";
 
 export function Projects() {
   const { data: projects = [] } = useQuery({
@@ -107,70 +107,22 @@ function ProjectCard({ p, onEdit }: { p: Project; onEdit: () => void }) {
           <Button variant="outline" onClick={() => rerun.mutate()} disabled={rerun.isPending}>Run setup</Button>
         </div>
       )}
-      <ProjectSpecs p={p} onShowSetup={() => (p.setup ? setShowSetup(true) : rerun.mutate())} />
+      <ProjectSpecs p={p} />
     </li>
   );
 }
 
-/** The project's OpenSpec capabilities: from the base branch, or from the checkout when specs are local. */
-function ProjectSpecs({ p, onShowSetup }: { p: Project; onShowSetup: () => void }) {
-  const [open, setOpen] = useState(false);
-  const [reading, setReading] = useState<string | null>(null);
+/** A link to the project's capabilities on the Specs page, with their count. */
+function ProjectSpecs({ p }: { p: Project }) {
   const { data } = useQuery({ queryKey: ["specs", p.id], queryFn: () => api.specs(p.id) });
-  const caps = data?.capabilities ?? [];
-  const where = data?.local ? "your checkout (specs are git-ignored here)" : `${p.baseBranch}`;
+  const n = data?.capabilities.length ?? 0;
   return (
     <div className="border-t border-rule px-5 py-3">
-      <button className="inline-flex items-center gap-1 text-sm text-ink-soft hover:text-ink" onClick={() => setOpen((v) => !v)} aria-expanded={open}>
-        <ChevronDown size={14} className={cn("transition-transform", !open && "-rotate-90")} /> Specs
-        <span className="text-ink-faint">{data ? `· ${caps.length} capabilit${caps.length === 1 ? "y" : "ies"}` : ""}</span>
-      </button>
-      {open && data && (
-        <div className="mt-2 pb-1">
-          {!caps.length ? (
-            <p className="text-sm text-ink-soft">
-              No capabilities in <code className="font-mono text-[12.5px]">openspec/specs</code> on {where} yet. They appear as finished changes are
-              archived.{" "}
-              <button className="text-draft hover:underline" onClick={onShowSetup}>
-                {p.setup ? "See the project setup" : "Run setup"}
-              </button>
-            </p>
-          ) : (
-            <>
-              <p className="mb-2 text-xs text-ink-faint">From {where}. Explore and propose are given the ones related to each request.</p>
-              <ul className="divide-y divide-rule rounded-lg border border-rule bg-card">
-                {caps.map((c) => (
-                  <li key={c.path}>
-                    <button className="flex w-full items-start gap-3 px-3 py-2 text-left hover:bg-paper" onClick={() => setReading(c.path)}>
-                      <BookOpen size={14} className="mt-0.5 shrink-0 text-ink-faint" aria-hidden />
-                      <span className="min-w-0 flex-1">
-                        <span className="block font-mono text-[13px] text-ink">{c.path}</span>
-                        {c.purpose && <span className="line-clamp-2 block text-sm text-ink-soft">{c.purpose}</span>}
-                      </span>
-                      <span className="shrink-0 text-xs text-ink-faint tabular-nums">
-                        {c.requirements.length} requirement{c.requirements.length === 1 ? "" : "s"}
-                      </span>
-                    </button>
-                  </li>
-                ))}
-              </ul>
-            </>
-          )}
-        </div>
-      )}
-      {reading && <SpecDialog projectId={p.id} path={reading} onClose={() => setReading(null)} />}
+      <Link to="/specs" search={{ project: p.id }} className="inline-flex items-center gap-1.5 text-sm text-ink-soft hover:text-draft">
+        <BookOpen size={14} /> Specs
+        <span className="text-ink-faint">{data ? `· ${n ? `${n} capabilit${n === 1 ? "y" : "ies"}` : "No specs yet"}` : ""}</span>
+      </Link>
     </div>
-  );
-}
-
-function SpecDialog({ projectId, path, onClose }: { projectId: string; path: string; onClose: () => void }) {
-  const { data, error } = useQuery({ queryKey: ["spec", projectId, path], queryFn: () => api.spec(projectId, path) });
-  return (
-    <Dialog open onClose={onClose} title={path} wide>
-      {error && <p className="text-sm text-fail">{error.message}</p>}
-      {/* The spec comes from the maintainer's own repository. */}
-      {data && <article className="doc" dangerouslySetInnerHTML={{ __html: marked.parse(data.text, { async: false }) as string }} />}
-    </Dialog>
   );
 }
 
@@ -242,8 +194,8 @@ function EditProjectDialog({ project, onClose }: { project: Project; onClose: ()
 
   const save = useMutation({
     mutationFn: () => {
-      const { name, baseBranch, setupCommand, testCommand, junitPath, notes, pipeline } = f;
-      return api.updateProject(project.id, { name, baseBranch, setupCommand, testCommand, junitPath, notes, pipeline, extraRepos: extra.split("\n").map((s) => s.trim()).filter(Boolean) });
+      const { name, baseBranch, setupCommand, testCommand, junitPath, lintCommand, typecheckCommand, gateModes, notes, pipeline, issueComments } = f;
+      return api.updateProject(project.id, { name, baseBranch, setupCommand, testCommand, junitPath, lintCommand, typecheckCommand, gateModes, notes, pipeline, issueComments, extraRepos: extra.split("\n").map((s) => s.trim()).filter(Boolean) });
     },
     onSuccess: () => {
       void qc.invalidateQueries({ queryKey: ["projects"] });
@@ -289,6 +241,14 @@ function EditProjectDialog({ project, onClose }: { project: Project; onClose: ()
           <Textarea rows={2} value={extra} onChange={(e) => setExtra(e.target.value)} className="font-mono" />
         </Field>
 
+        <label className="flex items-start gap-2 text-sm">
+          <input type="checkbox" className="mt-1 accent-draft" checked={!!f.issueComments} onChange={(e) => set("issueComments", e.target.checked)} />
+          <span>
+            <span className="block font-medium">Issue comments</span>
+            <span className="block text-xs text-ink-faint">Comment on the linked GitHub issue when a change starts and when its PR opens</span>
+          </span>
+        </label>
+
         <details className="rounded-lg border border-rule bg-card px-4 py-3">
           <summary className="cursor-pointer text-sm font-medium">Commands (detected by setup)</summary>
           <div className="mt-3 space-y-4">
@@ -303,6 +263,22 @@ function EditProjectDialog({ project, onClose }: { project: Project; onClose: ()
                 <Input value={f.junitPath} onChange={(e) => set("junitPath", e.target.value)} className="font-mono" />
               </Field>
             </div>
+            {GATES.map((g) => (
+              <div key={g} className="grid gap-4 sm:grid-cols-[1fr_10rem]">
+                <Field
+                  label={g === "lint" ? "Lint command" : "Typecheck command"}
+                  hint="Empty: none. Runs in every Verify round; only a failure that wasn't there before the change counts"
+                >
+                  <Input value={g === "lint" ? f.lintCommand : f.typecheckCommand} onChange={(e) => set(g === "lint" ? "lintCommand" : "typecheckCommand", e.target.value)} className="font-mono" />
+                </Field>
+                <Field label="When it fails" hint={f.gateModes[g] === "blocking" ? "Back to Implement" : "Shown, never blocks"}>
+                  <Select value={f.gateModes[g]} onChange={(e) => set("gateModes", { ...f.gateModes, [g]: e.target.value as GateMode })}>
+                    <option value="blocking">Blocking</option>
+                    <option value="advisory">Advisory</option>
+                  </Select>
+                </Field>
+              </div>
+            ))}
           </div>
         </details>
 

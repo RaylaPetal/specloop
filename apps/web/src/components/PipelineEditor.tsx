@@ -54,7 +54,7 @@ function ModelPicker({ cfg, catalog, onChange, label }: { cfg: AgentConfig; cata
 }
 
 const PHASE_HELP: Record<string, string> = {
-  explore: "Only when a change starts with Explore: investigates and suggests approaches, then waits for you",
+  explore: "Features started with Explore, and spikes: investigates and suggests approaches, then waits for you",
   propose: "Writes the OpenSpec proposal",
   design: "Writes delta specs and design against the real code",
   tasks: "Breaks the work into testable tasks, validated by OpenSpec",

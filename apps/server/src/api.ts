@@ -7,27 +7,38 @@ import { lstat, readdir, readFile, rm } from "node:fs/promises";
 import { basename, isAbsolute, join, normalize, resolve } from "node:path";
 import {
   AGENT_KINDS,
+  CHANGE_TYPE_PRESETS,
+  CHANGE_TYPES,
+  changePhases,
+  deliveryRefusal,
+  exploreFor,
+  INSIGHT_PERIODS,
+  PHASE_LABEL,
   PIPELINE,
   PipelineConfigSchema,
   TOOL_IDS,
   type AgentAvailability,
   type ChangeDetail,
+  type InsightsFilters,
   type StreamMessage,
 } from "@specloop/shared";
 import { adapters } from "./agents/index.js";
 import { DEMO_PIPELINE, seedDemo } from "./demo.js";
-import { newChangeRow, type Engine } from "./engine.js";
+import { branchOf, newChangeRow, type Engine } from "./engine.js";
 import { modelCatalog } from "./models.js";
-import { DATA_DIR, DOCS_DIR, WORKTREES_DIR } from "./paths.js";
+import { DATA_DIR, WORKTREES_DIR } from "./paths.js";
 import { isSetupRunning, startSetup } from "./setup.js";
 import { installTool, toolStatus } from "./tools.js";
 import { PrError, pushAndOpenPr } from "./pr.js";
+import { commentOnIssue, getIssue, listIssues } from "./github.js";
 import { applyToBase } from "./merge.js";
 import type { DeliveryWatcher } from "./delivery.js";
 import { behindBase, unpushed } from "./sync.js";
-import { changeDocsDir, SPEC_DIFF_EXCLUDES } from "./openspec.js";
-import { listCapabilities, readCapability } from "./specs.js";
+import { changeDocsSource, SPEC_DIFF_EXCLUDES } from "./openspec.js";
+import { allSpecs, listCapabilities, readCapability, traceCapability } from "./specs.js";
 import { estimateCost } from "./estimate.js";
+import { buildInbox } from "./inbox.js";
+import { computeInsights } from "./insights.js";
 import { envName, LIMIT_KEYS, LIMIT_MAX, LIMIT_MIN, readLimits } from "./limits.js";
 import { git } from "./shell.js";
 import type { Store } from "./store.js";
@@ -40,9 +51,14 @@ const ProjectInput = z.object({
   setupCommand: z.string().default(""),
   testCommand: z.string().default(""),
   junitPath: z.string().default(""),
+  lintCommand: z.string().default(""),
+  typecheckCommand: z.string().default(""),
+  gateModes: z.object({ lint: z.enum(["blocking", "advisory"]), typecheck: z.enum(["blocking", "advisory"]) }).partial().optional(),
   extraRepos: z.array(z.string()).default([]),
   notes: z.string().default(""),
   pipeline: PipelineConfigSchema.nullable().default(null),
+  /** Optional with no default, so a PATCH that leaves it out keeps the saved value. */
+  issueComments: z.boolean().optional(),
 });
 
 const ChangeInput = z.object({
@@ -50,12 +66,17 @@ const ChangeInput = z.object({
   title: z.string().min(1),
   request: z.string().min(1),
   pipeline: PipelineConfigSchema.optional(),
-  /** Explore and pause for the human before writing the proposal. */
+  /** Explore and pause for the human before writing the proposal (a Feature's option; other types decide it). */
   explore: z.boolean().default(false),
+  /** What kind of work it is: sets the steps it runs. */
+  type: z.enum(CHANGE_TYPES).default("feature"),
   /** Follow up on this finished change. */
   parentId: z.string().optional(),
   /** Indices into the parent's leftover review issues, added to the request. */
   issues: z.array(z.number().int().nonnegative()).default([]),
+  /** The GitHub issue the change starts from (not `issues`, which are the parent's leftover review issues). */
+  issueNumber: z.number().int().positive().optional(),
+  issueUrl: z.string().default(""),
 });
 
 export function api(store: Store, engine: Engine, delivery?: DeliveryWatcher) {
@@ -107,7 +128,7 @@ export function api(store: Store, engine: Engine, delivery?: DeliveryWatcher) {
     if (!top) return c.json({ error: `Not a git repository: ${repoPath}` }, 400);
     if (store.listProjects().some((p) => p.repoPath === top)) return c.json({ error: `Already added: ${top}` }, 409);
     const baseBranch = body.baseBranch || (await defaultBranch(top));
-    const project = store.createProject({ ...body, name: body.name.trim() || basename(top), repoPath: top, baseBranch });
+    const project = store.createProject({ ...body, gateModes: { lint: body.gateModes?.lint ?? "blocking", typecheck: body.gateModes?.typecheck ?? "blocking" }, name: body.name.trim() || basename(top), repoPath: top, baseBranch });
     startSetup(store, project.id);
     return c.json(store.getProject(project.id));
   });
@@ -140,8 +161,15 @@ export function api(store: Store, engine: Engine, delivery?: DeliveryWatcher) {
     return c.json({ projectId: project.id, changeId: row.id });
   });
   app.patch("/projects/:id", async (c) => {
-    const body = ProjectInput.partial().parse(await c.req.json());
-    const p = store.updateProject(c.req.param("id"), body);
+    const raw = await c.req.json();
+    const parsed = ProjectInput.partial().parse(raw);
+    // `.partial()` still fills in each field's default, which would blank every field the request left out:
+    // keep only the keys that were sent.
+    const sent = new Set(raw && typeof raw === "object" ? Object.keys(raw) : []);
+    const { gateModes, ...body } = Object.fromEntries(Object.entries(parsed).filter(([k]) => sent.has(k))) as typeof parsed;
+    const current = store.getProject(c.req.param("id"));
+    if (!current) return c.json({ error: "not found" }, 404);
+    const p = store.updateProject(c.req.param("id"), { ...body, ...(gateModes ? { gateModes: { ...current.gateModes, ...gateModes } } : {}) });
     return p ? c.json(p) : c.json({ error: "not found" }, 404);
   });
   // Removes the project with its changes and their worktrees. Branches stay in the repo, so no work is lost.
@@ -168,19 +196,28 @@ export function api(store: Store, engine: Engine, delivery?: DeliveryWatcher) {
     if (body.parentId) {
       const parent = store.getChange(body.parentId);
       if (!parent || parent.projectId !== project.id) return c.json({ error: "The change to follow up on isn't in this project" }, 400);
+      if (deliveryRefusal(parent)) return c.json({ error: deliveryRefusal(parent) }, 409);
       if (parent.status !== "done") return c.json({ error: "Follow up on a change once it is done" }, 409);
       const leftovers = store.leftoverIssues(parent.id);
       const picked = [...new Set(body.issues)].map((i) => leftovers[i]).filter(Boolean);
       if (picked.length)
         request += `\n\nAlso address these issues the review of "${parent.title}" left open:\n${picked.map((i) => `- ${i.file ? `\`${i.file}\`: ` : ""}${i.description}`).join("\n")}`;
     }
+    const issue = body.issueNumber ? { number: body.issueNumber, url: body.issueUrl } : undefined;
     const row = {
-      ...newChangeRow(project, body.title, request, pipeline, body.explore),
+      ...newChangeRow(project, body.title, request, pipeline, body.explore, body.type, issue),
       parentId: body.parentId ?? "",
-      estimate: estimateCost(store, project.id, pipeline, body.explore),
+      estimate: estimateCost(store, project.id, pipeline, { type: body.type, explore: exploreFor(body.type, body.explore) }),
     };
     store.insertChange(row);
     engine.enqueue(row.id);
+    if (issue && project.issueComments) {
+      // Not awaited: a failed comment is a warning on the change, never a reason not to start it.
+      const text = `Specloop started work on this issue: **${row.title}** (branch \`${branchOf(row)}\`).`;
+      void commentOnIssue(project.repoPath, issue.number, text).catch((e) =>
+        store.addEvent(row.id, null, "warning", `Couldn't comment on issue #${issue.number}`, e instanceof Error ? e.message : String(e)),
+      );
+    }
     return c.json(store.getChange(row.id));
   });
   app.get("/changes/:id", async (c) => {
@@ -195,6 +232,9 @@ export function api(store: Store, engine: Engine, delivery?: DeliveryWatcher) {
       testRuns: store.listTestRuns(change.id),
       decisions: store.listDecisions(change.id),
       lockedFiles: store.getChangeRow(change.id)!.state.testFiles,
+      testLabels: store.getChangeRow(change.id)!.state.testLabels,
+      gateBaseline: store.getChangeRow(change.id)!.state.gateBaseline,
+      checkpoints: store.listCheckpoints(change.id),
       behind: await behindBase(change, store.getProject(change.projectId)!).catch(() => null),
       unpushed: await unpushed(change, store.getProject(change.projectId)!.repoPath),
       parent: change.parentId ? store.link(change.parentId) : null,
@@ -214,19 +254,11 @@ export function api(store: Store, engine: Engine, delivery?: DeliveryWatcher) {
     const repo = store.getProject(change.projectId)?.repoPath;
     return repo && change.branch && existsSync(repo) ? { cwd: repo, ref: change.branch } : null;
   };
-  /** The change's OpenSpec documents: in its worktree, or the copy kept when it shipped. */
-  const docsDirOf = async (change: Change) => {
-    if (change.worktreePath && existsSync(change.worktreePath)) {
-      const dir = await changeDocsDir(change.worktreePath, change.slug);
-      if (dir) return dir;
-    }
-    const kept = join(DOCS_DIR, change.id);
-    return existsSync(kept) ? kept : null;
-  };
   app.get("/changes/:id/docs", async (c) => {
     const change = store.getChange(c.req.param("id"));
     if (!change) return c.json({});
-    const dir = await docsDirOf(change);
+    const source = await changeDocsSource(change, store.getProject(change.projectId), true);
+    const dir = source?.kind === "dir" ? source.dir : null;
     const docs: Record<string, string> = {};
     if (dir) {
       // exploration → proposal → specs → design → tasks, the order they are written in.
@@ -284,6 +316,12 @@ export function api(store: Store, engine: Engine, delivery?: DeliveryWatcher) {
   action("resume", (id) => engine.resume(id));
   action("cancel", (id) => engine.cancel(id));
   action("approve", (id, body) => engine.approve(id, typeof body.notes === "string" ? body.notes : ""));
+  // A finished spike goes on as a Feature that explored; its estimate becomes the Feature's (Explore included).
+  action("continue", (id, body) => {
+    engine.continueAsFeature(id, typeof body.notes === "string" ? body.notes : "");
+    const change = store.getChange(id)!;
+    store.updateChange(id, { estimate: estimateCost(store, change.projectId, change.pipeline, { type: "feature", explore: true }) });
+  });
   action("request-changes", (id, body) => {
     const feedback = z.string().trim().min(1, "Say what should change").parse(body.feedback);
     engine.requestProposalChanges(id, feedback);
@@ -305,7 +343,33 @@ export function api(store: Store, engine: Engine, delivery?: DeliveryWatcher) {
     if (!project) return c.json({ error: "not found" }, 404);
     const raw = c.req.query("pipeline");
     const pipeline = raw ? PipelineConfigSchema.parse(JSON.parse(raw)) : (project.pipeline ?? store.defaultPipeline());
-    return c.json({ estimate: estimateCost(store, project.id, pipeline, c.req.query("explore") === "1") });
+    const type = z.enum(CHANGE_TYPES).default("feature").parse(c.req.query("type") || undefined);
+    return c.json({ estimate: estimateCost(store, project.id, pipeline, { type, explore: exploreFor(type, c.req.query("explore") === "1") }) });
+  });
+
+  // ---- a project's GitHub issues (New change form)
+  /** Open issues; when gh can't list them, `unavailable` says why (status 200, shown in place of the list). */
+  app.get("/projects/:id/issues", async (c) => {
+    const project = store.getProject(c.req.param("id"));
+    if (!project) return c.json({ error: "not found" }, 404);
+    try {
+      return c.json({ issues: await listIssues(project.repoPath, c.req.query("q") ?? ""), unavailable: "" });
+    } catch (e) {
+      if (e instanceof PrError) return c.json({ issues: [], unavailable: e.message });
+      throw e;
+    }
+  });
+  /** One issue, with the request a change started from it gets. */
+  app.get("/projects/:id/issues/:number", async (c) => {
+    const project = store.getProject(c.req.param("id"));
+    if (!project) return c.json({ error: "not found" }, 404);
+    const n = z.coerce.number().int().positive().parse(c.req.param("number"));
+    try {
+      return c.json(await getIssue(project.repoPath, n));
+    } catch (e) {
+      if (e instanceof PrError) return c.json({ error: e.message }, e.status);
+      throw e;
+    }
   });
 
   // ---- a project's OpenSpec capabilities
@@ -321,6 +385,16 @@ export function api(store: Store, engine: Engine, delivery?: DeliveryWatcher) {
     const text = await readCapability(project, path);
     return text === null ? c.json({ error: "No such capability" }, 404) : c.json({ path, text });
   });
+  /** One capability's requirements with the changes and labelled tests behind each. */
+  app.get("/projects/:id/trace/*", async (c) => {
+    const project = store.getProject(c.req.param("id"));
+    if (!project) return c.json({ error: "not found" }, 404);
+    const path = decodeURIComponent(c.req.path.replace(/^.*?\/trace\//, ""));
+    const trace = await traceCapability(store, project, path);
+    return trace ? c.json(trace) : c.json({ error: "No such capability" }, 404);
+  });
+  /** Every project's capabilities, for the Specs page. */
+  app.get("/specs", async (c) => c.json(await allSpecs(store.listProjects())));
   app.get("/changes/:id/leftover-issues", (c) => c.json(store.leftoverIssues(c.req.param("id"))));
 
   // ---- diff review
@@ -333,14 +407,42 @@ export function api(store: Store, engine: Engine, delivery?: DeliveryWatcher) {
       .parse(await c.req.json());
     return c.json(store.addComment({ changeId: id, ...b }));
   });
+  // `{ body }` edits a pending Specloop comment; `{ selected }` / `{ dismissed: true }` handle an unsent GitHub comment.
   app.patch("/changes/:id/comments/:cid", async (c) => {
-    const { body } = z.object({ body: z.string().trim().min(1, "Write a comment") }).parse(await c.req.json());
-    const out = store.updateComment(c.req.param("id"), c.req.param("cid"), body);
-    return out ? c.json(out) : c.json({ error: "Only pending comments can be edited" }, 409);
+    const b = z
+      .union([
+        z.object({ body: z.string().trim().min(1, "Write a comment") }).strict(),
+        z.object({ selected: z.boolean() }).strict(),
+        z.object({ dismissed: z.literal(true) }).strict(),
+      ])
+      .parse(await c.req.json());
+    if ("body" in b) {
+      const out = store.updateComment(c.req.param("id"), c.req.param("cid"), b.body);
+      if (out === "github") return c.json({ error: "A GitHub comment can't be edited here; edit it on GitHub" }, 409);
+      return out ? c.json(out) : c.json({ error: "Only pending comments can be edited" }, 409);
+    }
+    const out = store.flagGithubComment(c.req.param("id"), c.req.param("cid"), b);
+    return out ? c.json(out) : c.json({ error: "Only GitHub comments not yet sent or dismissed can be selected or dismissed" }, 409);
   });
-  app.delete("/changes/:id/comments/:cid", (c) =>
-    store.deleteComment(c.req.param("id"), c.req.param("cid")) ? c.json({ ok: true }) : c.json({ error: "Only pending comments can be deleted" }, 409),
-  );
+  app.delete("/changes/:id/comments/:cid", (c) => {
+    const out = store.deleteComment(c.req.param("id"), c.req.param("cid"));
+    if (out === "github") return c.json({ error: "A GitHub comment can't be deleted; dismiss it instead" }, 409);
+    return out ? c.json({ ok: true }) : c.json({ error: "Only pending comments can be deleted" }, 409);
+  });
+  /** "Check now": reads the pull request's review comments right away. */
+  app.post("/changes/:id/github-comments/refresh", async (c) => {
+    const id = c.req.param("id");
+    if (!store.getChange(id)) return c.json({ error: "not found" }, 404);
+    if (!delivery) return c.json({ error: "Not watching pull requests" }, 409);
+    await delivery.checkComments(id, true);
+    return c.json({ ...delivery.commentsStatus(id), comments: store.listComments(id) });
+  });
+  /** When the PR's comments were last read, and why that failed if it did. */
+  app.get("/changes/:id/comments/github-status", (c) => {
+    const id = c.req.param("id");
+    if (!store.getChange(id)) return c.json({ error: "not found" }, 404);
+    return c.json(delivery?.commentsStatus(id) ?? { checkedAt: null, problem: "" });
+  });
   action("review", (id, body) => engine.sendReview(id, typeof body.note === "string" ? body.note : ""));
 
   app.post("/changes/:id/sync", async (c) => {
@@ -354,9 +456,17 @@ export function api(store: Store, engine: Engine, delivery?: DeliveryWatcher) {
       return c.json({ error: (e as Error).message }, 409);
     }
   });
-  action("retry", (id, body) => {
-    const phase = z.enum(PIPELINE).parse(body.phase ?? store.getChange(id)!.phase);
+  app.post("/changes/:id/retry", async (c) => {
+    const id = c.req.param("id");
+    const change = store.getChange(id);
+    if (!change) return c.json({ error: "not found" }, 404);
+    const body = (await c.req.json().catch(() => ({}))) as Record<string, unknown>;
+    const phase = z.enum(PIPELINE).parse(body.phase ?? change.phase);
+    // Only the steps the type runs; rerunning a Feature from Explore turns Explore on.
+    if (!changePhases(change).includes(phase) && !(phase === "explore" && change.type === "feature"))
+      return c.json({ error: `A ${CHANGE_TYPE_PRESETS[change.type].label.toLowerCase()} doesn't run ${PHASE_LABEL[phase]}` }, 400);
     engine.retryFrom(id, phase, typeof body.instruction === "string" ? body.instruction : "");
+    return c.json(store.getChange(id));
   });
 
   app.post("/changes/:id/apply", async (c) => {
@@ -449,6 +559,24 @@ export function api(store: Store, engine: Engine, delivery?: DeliveryWatcher) {
     const { text } = z.object({ text: z.string() }).parse(await c.req.json());
     const d = store.setOverride(c.req.param("id"), text.trim());
     return d ? c.json(d) : c.json({ error: "not found" }, 404);
+  });
+  app.post("/decisions/:id/reviewed", (c) => {
+    const d = store.markReviewed(c.req.param("id"));
+    return d ? c.json(d) : c.json({ error: "not found" }, 404);
+  });
+
+  // ---- inbox
+  app.get("/inbox", (c) => c.json(buildInbox(store, c.req.query("projectId") || undefined)));
+
+  // ---- insights
+  /** Figures across changes; an unknown project simply matches no changes. */
+  app.get("/insights", (c) => {
+    const period = c.req.query("period") || "30";
+    const type = c.req.query("type") || "all";
+    if (!(INSIGHT_PERIODS as readonly string[]).includes(period)) return c.json({ error: "Unknown period" }, 400);
+    if (type !== "all" && !(CHANGE_TYPES as readonly string[]).includes(type)) return c.json({ error: "Unknown change type" }, 400);
+    const filters = { projectId: c.req.query("project") || "all", type, period } as InsightsFilters;
+    return c.json(computeInsights(store, filters));
   });
 
   // ---- open in IDE

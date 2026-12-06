@@ -3,8 +3,9 @@
 import { useEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode } from "react";
 import { useNavigate } from "@tanstack/react-router";
 import { useQuery } from "@tanstack/react-query";
-import { CornerDownLeft, FolderGit2, LayoutGrid, Search, SlidersHorizontal, Zap } from "lucide-react";
+import { BookOpen, ChartColumn, CornerDownLeft, FolderGit2, Github, Inbox, LayoutGrid, Search, SlidersHorizontal, Zap } from "lucide-react";
 import { api } from "../api";
+import { ALL_SPECS_KEY } from "../pages/Specs";
 import { STATUS_META } from "./status";
 import { cn, Dialog } from "./ui";
 
@@ -44,22 +45,26 @@ export const SHORTCUTS: { keys: string[]; what: string }[] = [
   { keys: ["?"], what: "Show these shortcuts" },
 ];
 
-// ---- "New change" from anywhere: the board opens its form when asked.
-let pendingNew = false;
+// ---- "New change" from anywhere: the board opens its form when asked (with the GitHub issue picker open if asked).
+export interface NewChangeRequest {
+  issue?: boolean;
+}
+let pendingNew: NewChangeRequest | null = null;
 const newListeners = new Set<() => void>();
-export function requestNewChange() {
-  pendingNew = true;
+export function requestNewChange(o: NewChangeRequest = {}) {
+  pendingNew = o;
   for (const l of newListeners) l();
 }
 /** The board calls `open` when N was pressed or the palette asked for a new change, even from another page. */
-export function useNewChangeRequests(open: () => void) {
+export function useNewChangeRequests(open: (o: NewChangeRequest) => void) {
   const ref = useRef(open);
   ref.current = open;
   useEffect(() => {
     const take = () => {
       if (!pendingNew) return;
-      pendingNew = false;
-      ref.current();
+      const o = pendingNew;
+      pendingNew = null;
+      ref.current(o);
     };
     take();
     newListeners.add(take);
@@ -158,17 +163,22 @@ function Palette({ onClose, onHelp }: { onClose: () => void; onHelp: () => void 
   const [at, setAt] = useState(0);
   const { data: changes = [] } = useQuery({ queryKey: ["changes"], queryFn: api.changes });
   const { data: projects = [] } = useQuery({ queryKey: ["projects"], queryFn: api.projects });
+  const { data: specs = [] } = useQuery({ queryKey: ALL_SPECS_KEY, queryFn: api.allSpecs });
   const pageActions = usePageActions();
   useEffect(() => ref.current?.showModal(), []);
 
   const items = useMemo<Item[]>(() => {
-    const go = (to: "/" | "/projects" | "/settings") => () => void nav({ to });
+    const go = (to: "/inbox" | "/" | "/insights" | "/specs" | "/projects" | "/settings") => () => void nav({ to });
     const t = q.trim().toLowerCase();
     const all: Item[] = [
       ...pageActions.map((a) => ({ id: `a:${a.id}`, group: "This change", label: a.label, icon: <Zap size={14} />, run: a.run })),
       { id: "new", group: "Actions", label: "New change", hint: "N", icon: <Zap size={14} />, run: () => (requestNewChange(), void nav({ to: "/" })) },
+      { id: "new-issue", group: "Actions", label: "New change from GitHub issue", icon: <Github size={14} />, run: () => (requestNewChange({ issue: true }), void nav({ to: "/" })) },
       { id: "keys", group: "Actions", label: "Keyboard shortcuts", hint: "?", icon: <Zap size={14} />, run: onHelp },
+      { id: "p:/inbox", group: "Pages", label: "Inbox", icon: <Inbox size={14} />, run: go("/inbox") },
       { id: "p:/", group: "Pages", label: "Changes", icon: <LayoutGrid size={14} />, run: go("/") },
+      { id: "p:/insights", group: "Pages", label: "Insights", icon: <ChartColumn size={14} />, run: go("/insights") },
+      { id: "p:/specs", group: "Pages", label: "Specs", icon: <BookOpen size={14} />, run: go("/specs") },
       { id: "p:/projects", group: "Pages", label: "Projects", icon: <FolderGit2 size={14} />, run: go("/projects") },
       { id: "p:/settings", group: "Pages", label: "Settings", icon: <SlidersHorizontal size={14} />, run: go("/settings") },
       // The 8 most recent until a search narrows them down.
@@ -188,11 +198,24 @@ function Palette({ onClose, onHelp }: { onClose: () => void; onHelp: () => void 
         icon: <FolderGit2 size={14} />,
         run: () => void nav({ to: "/", search: { project: p.id } }),
       })),
+      // Capabilities only once a search narrows them down.
+      ...(t
+        ? specs.flatMap((s) =>
+            s.capabilities.map((c) => ({
+              id: `s:${s.project.id}:${c.path}`,
+              group: "Specs",
+              label: `${s.project.name} · ${c.path}`,
+              hint: "Open spec",
+              icon: <BookOpen size={14} />,
+              run: () => void nav({ to: "/specs", search: { project: s.project.id, cap: c.path } }),
+            })),
+          )
+        : []),
     ];
     if (!t) return all;
     const words = t.split(/\s+/);
     return all.filter((i) => words.every((w) => `${i.label} ${i.group}`.toLowerCase().includes(w)));
-  }, [q, changes, projects, pageActions, nav, onHelp]);
+  }, [q, changes, projects, specs, pageActions, nav, onHelp]);
 
   useEffect(() => setAt(0), [q]);
   const run = (i: Item | undefined) => {

@@ -2,9 +2,11 @@
 //   PR open   → `gh pr view` says MERGED (CLOSED is recorded, not shipped)
 //   applied   → the base branch has a new commit and the change's files there match the change's branch
 // Everything reads the main repository, so it keeps working after a worktree is removed. Nothing here fails a change.
+// On the same schedule it reads the review comments of open pull requests (see checkComments).
 import { existsSync } from "node:fs";
-import type { Change, Project } from "@specloop/shared";
+import { deliveryRefusal, type Change, type Project } from "@specloop/shared";
 import type { Engine } from "./engine.js";
+import { fetchPrFeedback } from "./github.js";
 import { SPEC_DIFF_EXCLUDES } from "./openspec.js";
 import { exec, git, gitRun } from "./shell.js";
 import type { Store } from "./store.js";
@@ -18,8 +20,12 @@ export class DeliveryWatcher {
   private prCheckedAt = new Map<string, number>();
   private checkedAt = new Map<string, number>();
   private inFlight = new Set<string>();
-  /** Last thing logged per change, so a repeating condition is logged once. */
+  /** Last thing logged per change (and per comment check), so a repeating condition is logged once. */
   private told = new Map<string, string>();
+  private commentsCheckedAt = new Map<string, number>();
+  private commentsInFlight = new Set<string>();
+  /** Why the last comment check of a change failed; "" or absent when it worked. */
+  private commentsProblem = new Map<string, string>();
 
   constructor(
     private store: Store,
@@ -38,18 +44,61 @@ export class DeliveryWatcher {
   }
 
   async checkAll() {
-    for (const c of this.store.listChanges()) if (this.watching(c)) await this.check(c.id);
+    for (const c of this.store.listChanges()) {
+      if (this.watching(c)) await this.check(c.id);
+      // Read again: the merge check may have shipped it or seen the PR closed.
+      const now = this.store.getChange(c.id);
+      if (now && this.watchingComments(now)) await this.checkComments(c.id);
+    }
   }
 
-  /** A change page was opened: check it now, at most once a minute. */
+  /** A change page was opened: check it now, at most once a minute (its PR comments too). */
   checkSoon(id: string) {
-    const last = this.checkedAt.get(id) ?? 0;
-    if (Date.now() - last < ON_DEMAND_MS) return;
-    void this.check(id);
+    if (Date.now() - (this.checkedAt.get(id) ?? 0) >= ON_DEMAND_MS) void this.check(id);
+    if (Date.now() - (this.commentsCheckedAt.get(id) ?? 0) >= ON_DEMAND_MS) void this.checkComments(id, true);
   }
 
   private watching(c: Change) {
     return c.status === "done" && !c.shippedAt && (!!c.appliedCommit || (!!c.prUrl && c.prState !== "closed"));
+  }
+
+  /** PR comments are read while the PR is open and the change hasn't shipped, whatever its status. */
+  watchingComments(c: Change) {
+    return !!c.prUrl && c.prState === "open" && !c.shippedAt && !deliveryRefusal(c);
+  }
+
+  commentsStatus(id: string): { checkedAt: number | null; problem: string } {
+    return { checkedAt: this.commentsCheckedAt.get(id) ?? null, problem: this.commentsProblem.get(id) ?? "" };
+  }
+
+  /**
+   * Imports the review comments of the change's open PR (see Store.syncGithubComments); `force` skips the per-PR rate
+   * limit. A failure (no gh, logged out, offline) is logged once and kept for the page; the change is left as it is.
+   * Returns how many comments were added.
+   */
+  async checkComments(id: string, force = false): Promise<number> {
+    const change = this.store.getChange(id);
+    const project = change && this.store.getProject(change.projectId);
+    if (!change || !project || !this.watchingComments(change) || this.commentsInFlight.has(id)) return 0;
+    if (!force && Date.now() - (this.commentsCheckedAt.get(id) ?? 0) < PR_EVERY_MS) return 0;
+    if (!existsSync(project.repoPath)) return 0;
+    this.commentsInFlight.add(id);
+    this.commentsCheckedAt.set(id, Date.now());
+    try {
+      const { comments } = await fetchPrFeedback(project.repoPath, change.prUrl);
+      const added = this.store.syncGithubComments(id, comments);
+      this.commentsProblem.delete(id);
+      this.told.delete(`${id}:comments`);
+      if (added) this.store.addEvent(id, null, "status", `${added} new comment${added === 1 ? "" : "s"} from the pull request`, change.prUrl);
+      return added;
+    } catch (e) {
+      const msg = (e as Error).message;
+      this.commentsProblem.set(id, msg);
+      this.tell(id, msg, "warning", "Couldn't read the pull request's comments", msg, `${id}:comments`);
+      return 0;
+    } finally {
+      this.commentsInFlight.delete(id);
+    }
   }
 
   /** Checks one change now; `force` skips the per-PR rate limit. Returns what it found. */
@@ -112,9 +161,9 @@ export class DeliveryWatcher {
     return out.trim().toUpperCase();
   }
 
-  private tell(id: string, key: string, kind: "status" | "warning", title: string, body: string) {
-    if (this.told.get(id) === key) return;
-    this.told.set(id, key);
+  private tell(id: string, key: string, kind: "status" | "warning", title: string, body: string, slot = id) {
+    if (this.told.get(slot) === key) return;
+    this.told.set(slot, key);
     this.store.addEvent(id, null, kind, title, body);
   }
 }

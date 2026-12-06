@@ -13,6 +13,17 @@ const { seedDemo, DEMO_PIPELINE: DEMO_GATED } = await import("../src/demo.js");
 const { buildPrompt } = await import("../src/prompts.js");
 const { api } = await import("../src/api.js");
 const DEMO_PIPELINE = { ...DEMO_GATED, loop: { ...DEMO_GATED.loop, proposalGate: false } };
+import type { StreamMessage } from "@specloop/shared";
+
+/** Every waiting change the store emits must carry an open checkpoint; returns the ones that didn't. */
+function watchCheckpoints(store: InstanceType<typeof Store>) {
+  const problems: string[] = [];
+  store.bus.on("message", (m: StreamMessage) => {
+    if (m.type === "change" && ["awaiting_approval", "needs_attention"].includes(m.change.status) && !m.change.checkpoint)
+      problems.push(`${m.change.status} without a checkpoint`);
+  });
+  return problems;
+}
 
 async function waitFor(store: InstanceType<typeof Store>, id: string, statuses: string[]) {
   const start = Date.now();
@@ -29,6 +40,7 @@ describe("run controls", () => {
     const store = new Store(openDb(":memory:"));
     const engine = new Engine(store);
     const project = await seedDemo(store, join(process.env.SPECLOOP_DATA!, "a"));
+    const problems = watchCheckpoints(store);
     // The scripted agent reports $0.01 per step: a $0.015 cap stops after the second step.
     const row = newChangeRow(project, "Capped", "Add slugify", { ...DEMO_PIPELINE, loop: { ...DEMO_PIPELINE.loop, maxCostUsd: 0.015 } });
     store.insertChange(row);
@@ -38,11 +50,16 @@ describe("run controls", () => {
     expect(first.status).toBe("needs_attention");
     expect(first.error).toMatch(/cost cap/);
     expect(first.phase).toBe("tasks");
+    expect(first.checkpoint).toMatchObject({ kind: "needs_you", answeredAt: null });
 
     engine.resume(row.id);
+    expect(store.listCheckpoints(row.id)[0]).toMatchObject({ id: first.checkpoint!.id, answer: "resumed" });
     const second = await waitFor(store, row.id, ["needs_attention", "done", "failed"]);
     expect(second.status).toBe("needs_attention");
     expect(second.phase).not.toBe("tasks"); // got further before stopping again
+    expect(second.checkpoint).toMatchObject({ kind: "needs_you", answeredAt: null });
+    expect(second.checkpoint!.id).not.toBe(first.checkpoint!.id);
+    expect(problems).toEqual([]);
   }, 90_000);
 
   it("passes the rerun instruction to every phase of the rerun, and lists changed files", async () => {

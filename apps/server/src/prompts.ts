@@ -1,5 +1,6 @@
-import type { AgentPhase, Capability, Change, Decision, Project, ReviewComment } from "@specloop/shared";
+import { presetOf, type AgentPhase, type Capability, type Change, type ChangeType, type Decision, type GateResult, type Project, type ReviewComment } from "@specloop/shared";
 import type { EngineState } from "./db.js";
+import { GATE_LABEL } from "./gates.js";
 
 /** OpenSpec change folder (moves to openspec/changes/archive/<date>-<slug> once archived). */
 export const changeDir = (c: Pick<Change, "slug">) => `openspec/changes/${c.slug}`;
@@ -33,6 +34,8 @@ interface Ctx {
   parent?: ParentContext;
   /** Existing capabilities that look related to the request (explore and propose only). */
   related?: Capability[];
+  /** Quality gate results of the latest Verify round (review only). */
+  gates?: GateResult[];
 }
 
 function relatedBlock(related: Capability[] | undefined) {
@@ -73,6 +76,7 @@ function header({ project, change, state, decisions, guide, parent }: Ctx) {
     ? `\nOther repositories you may read for context:\n${project.extraRepos.map((r) => `- ${r}`).join("\n")}\n`
     : "";
   return `# Change: ${change.title}
+Change type: ${presetOf(change.type).label}
 
 ## Original request
 ${change.request.trim()}
@@ -100,19 +104,89 @@ ${parent ? parentBlock(parent) : ""}${extra}${project.notes.trim() ? `\n## Proje
 const NO_CODE = "Do NOT modify source code or tests in this phase; only write the OpenSpec artifacts named above.";
 
 /**
- * The maintainer's code review as implement feedback: their overall note first, then each line comment with where it
- * is and the line it was written on.
+ * The maintainer's code review as implement feedback: their overall note first, then the review summaries left on
+ * the pull request, then each line comment with where it is and the line it was written on (a comment on a whole
+ * file or a removed line has no line). GitHub comments name their author.
  */
-export function reviewFeedback(note: string, comments: Pick<ReviewComment, "file" | "line" | "lineText" | "body">[]): string {
+export function reviewFeedback(
+  note: string,
+  comments: (Pick<ReviewComment, "file" | "line" | "lineText" | "body"> & Partial<Pick<ReviewComment, "source" | "author">>)[],
+): string {
   const parts: string[] = [];
   if (note.trim()) parts.push(note.trim());
-  for (const c of comments) {
-    parts.push(`### ${c.file}:${c.line}\n> ${c.lineText.trim() || "(empty line)"}\n\n${c.body.trim()}`);
+  const fromGithub = (c: (typeof comments)[number]) => c.source === "github";
+  for (const c of comments.filter((c) => fromGithub(c) && !c.file)) parts.push(`From @${c.author || "ghost"} on the pull request:\n${c.body.trim()}`);
+  for (const c of comments.filter((c) => c.file)) {
+    const who = fromGithub(c) ? ` (from @${c.author || "ghost"} on GitHub)` : "";
+    parts.push(
+      c.line > 0
+        ? `### ${c.file}:${c.line}${who}\n> ${c.lineText.trim() || "(empty line)"}\n\n${c.body.trim()}`
+        : `### ${c.file}${who}\n\n${c.body.trim()}`,
+    );
   }
   return parts.join("\n\n");
 }
 
+function gatesBlock(gates: GateResult[] | undefined) {
+  if (!gates?.length) return "";
+  const failing = gates.filter((g) => !g.passed && g.mode === "advisory");
+  return `
+
+## Quality gates (last Verify round)
+${gates
+  .map((g) => `- ${GATE_LABEL[g.gate]} \`${g.command}\`: ${g.passed ? "passed" : `failed (exit ${g.exitCode})`}, ${g.mode}${g.reason ? ` (${g.reason})` : ""}`)
+  .join("\n")}${
+    failing.length
+      ? `\nAdvisory gates failed; they do not block on their own. Judge whether the change caused problems worth a blocking issue:\n${failing
+          .map((g) => `### ${GATE_LABEL[g.gate]} output (tail)\n\`\`\`\n${g.outputTail.slice(-2500)}\n\`\`\``)
+          .join("\n")}`
+      : ""
+  }`;
+}
+
+const NO_DELTAS = "This change type writes no delta specs (its OpenSpec change is marked `skip_specs`)";
+
+/** What each change type adds to a step's job. A Feature adds nothing. */
+const TYPE_RULES: Record<ChangeType, Partial<Record<AgentPhase, string>>> = {
+  feature: {},
+  bugfix: {
+    propose: `This change fixes a bug. Describe the observed behaviour and the expected behaviour, how to reproduce it, and the suspected cause. List the capability whose behaviour is fixed under Capabilities.`,
+    tasks: `This bugfix has no design step, so you also write the delta spec: \`specs/<capability>/spec.md\` with a scenario for the buggy case describing the correct behaviour (ADDED, or MODIFIED when the capability already exists in \`openspec/specs/\`). Write no design.md. The first task reproduces the bug with a test.`,
+    tests: `This change fixes a bug: at least one test labelled \`new\` must reproduce the bug, so it FAILS on the current code. Without one the tests are sent back.`,
+    implement: `Fix the root cause with the smallest change that does it. No unrelated refactors.`,
+    review: `Check that the fix addresses the root cause, not just the symptom, and that the reproducing test really exercises the bug.`,
+  },
+  refactor: {
+    propose: `This change is a refactor: state the structural goal. Observable behaviour must not change. List no capabilities: ${NO_DELTAS}.`,
+    design: `${NO_DELTAS}: write \`design.md\` only, no \`specs/\`.`,
+    tasks: `${NO_DELTAS}; don't write any.`,
+    tests: `This change is a refactor: pin today's behaviour of the code being restructured. Every test is held to \`keeps\` and must PASS on the current code. ${NO_DELTAS}, so leave \`capability\` and \`requirement\` empty and put the task's acceptance criterion in \`criterion\`.`,
+    implement: `This change is a refactor: no observable behaviour may change (outputs, errors, public interfaces, side effects).`,
+    review: `This change is a refactor: any change in observable behaviour (outputs, errors, public interfaces, side effects) is a blocking issue.`,
+  },
+  upgrade: {
+    propose: `This change is a dependency upgrade. Write a minimal proposal: the dependency, the version it goes from and the version it goes to, why, and the breaking changes found in its changelog or migration guide (use Context7 when it is available). List no capabilities; write no delta specs and no design: ${NO_DELTAS}.`,
+    tasks: `This change is a dependency upgrade: tasks are bumping the dependency, fixing each breaking change found, and updating the lockfile. ${NO_DELTAS}; don't write any, and no design.md.`,
+    tests: `This change is a dependency upgrade: pin the behaviour the project relies on from the dependency. Every test is held to \`keeps\` and must PASS before the bump. ${NO_DELTAS}, so leave \`capability\` and \`requirement\` empty and put the task's acceptance criterion in \`criterion\`.`,
+    implement: `This change is a dependency upgrade: bump the dependency and fix what breaks, nothing else.`,
+    review: `This change is a dependency upgrade: anything beyond the bump and the fixes it needs is a blocking issue.`,
+  },
+  spike: {
+    explore: `This change is a spike: the exploration is the deliverable and nothing is built after it. Be concrete about the evidence (files, measurements, docs) and the approaches.`,
+  },
+};
+
+/** The change type's instructions for one step, or "" (always "" for a Feature). */
+export function typeBlock(type: ChangeType, phase: AgentPhase): string {
+  const rule = TYPE_RULES[type]?.[phase];
+  return rule ? `\n\n## ${presetOf(type).label}\n${rule}` : "";
+}
+
 export function buildPrompt(phase: AgentPhase, ctx: Ctx): string {
+  return jobPrompt(phase, ctx) + typeBlock(ctx.change.type, phase);
+}
+
+function jobPrompt(phase: AgentPhase, ctx: Ctx): string {
   const h = header(ctx);
   const dir = changeDir(ctx.change);
   const { state, project } = ctx;
@@ -182,7 +256,22 @@ ${project.testCommand ? `The detected test command is \`${project.testCommand}\`
 Make it write a JUnit XML (or, for .NET, TRX) report and return its path in \`junitPath\`${project.junitPath ? ` (detected: \`${project.junitPath}\`; a trailing slash means a folder of reports)` : ""}.
 Run only the new tests (filter to them) to confirm they compile and fail only because the feature is missing; don't
 run the whole suite over and over.
-List every test file you created or modified in \`testFiles\`.`;
+List every test file you created or modified in \`testFiles\`.
+
+Label every test you wrote in \`tests\`, one entry per test:
+- \`file\`: its repo-relative test file; \`name\`: the test's name exactly as the test runner reports it;
+- \`capability\` and \`requirement\`: what it covers, as named in the change's delta specs; \`criterion\`: the acceptance criterion or scenario it checks;
+- \`expectation\`: \`new\` when it checks behaviour this change adds (it must FAIL before implementation), \`keeps\` when it
+  checks existing behaviour the change must not break (it must PASS before implementation).
+Provide \`fileCommand\`: a shell command run from the repo root that runs ONLY the given test files, with \`{files}\`
+standing for their space-separated, shell-quoted repo-relative paths, writing the same report as \`testCommand\` when it
+can; an empty string if the stack cannot run single files.
+Before the tests are locked, Specloop runs them in the worktree as it is now (no feature code) and checks each test
+against its label: a \`new\` test that passes or is skipped, or a \`keeps\` test that fails, sends the tests back to you.
+With a JUnit/TRX report each test is checked by name; without one, by running its file alone, so put \`new\` and
+\`keeps\` tests in separate files when the project writes no report.${
+        state.feedback ? `\n\n## Fix this first\n${state.feedback}` : ""
+      }`;
 
     case "implement":
       return `${h}
@@ -213,6 +302,6 @@ The locked acceptance tests already pass consistently. Check for:
 - spec scenarios or acceptance criteria that are not really satisfied, or satisfied only for the tested inputs;
 - tests that were weakened, skipped or special-cased in production code;
 - scope creep, dead code, security problems, broken conventions, missing error handling.
-Use \`request_changes\` only for blocking issues. Put nits under severity "minor". Do not modify any files.`;
+Use \`request_changes\` only for blocking issues. Put nits under severity "minor". Do not modify any files.${gatesBlock(ctx.gates)}`;
   }
 }

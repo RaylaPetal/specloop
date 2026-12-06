@@ -10,6 +10,9 @@ export interface Detected {
   testCommand: string;
   /** JUnit/TRX report the test command writes, or a folder (trailing slash) of them. */
   junitPath: string;
+  /** Linter and type checker commands (quality gates), empty when none was found. */
+  lintCommand: string;
+  typecheckCommand: string;
 }
 
 const SKIP = new Set(["node_modules", ".git", "bin", "obj", "dist", "build", "target", ".venv", "venv", "vendor", ".codegraph"]);
@@ -44,6 +47,8 @@ export async function detectProject(root: string): Promise<Detected> {
   const setup: string[] = [];
   let testCommand = "";
   let junitPath = "";
+  let lintCommand = "";
+  let typecheckCommand = "";
 
   // ---- .NET
   const projects = files.filter((f) => /\.(cs|fs)proj$/.test(f));
@@ -59,6 +64,8 @@ export async function detectProject(root: string): Promise<Detected> {
       testCommand = `dotnet test ${JSON.stringify(entry)} --logger trx --results-directory .specloop-results`;
       junitPath = ".specloop-results/";
     }
+    lintCommand = `dotnet format ${JSON.stringify(entry)} --verify-no-changes`;
+    typecheckCommand = `dotnet build ${JSON.stringify(entry)} --no-restore`;
   }
 
   // ---- Node
@@ -84,6 +91,12 @@ export async function detectProject(root: string): Promise<Detected> {
         testCommand = `${pm === "npm" ? "npm" : pm} test`;
       }
     }
+    const scripts = pkg.scripts ?? {};
+    const eslint = !!deps.eslint || files.some((f) => /^(eslint\.config\.[cm]?[jt]s|\.eslintrc(\.\w+)?)$/.test(f));
+    const biome = !!deps["@biomejs/biome"] || at("biome.json") || at("biome.jsonc");
+    lintCommand ||= scripts.lint ? `${pm} run lint` : eslint ? `${x} eslint .` : biome ? `${x} biome lint .` : "";
+    const tcScript = ["typecheck", "type-check"].find((k) => scripts[k]);
+    typecheckCommand ||= tcScript ? `${pm} run ${tcScript}` : deps.typescript && at("tsconfig.json") ? `${x} tsc --noEmit` : "";
   }
 
   // ---- Python
@@ -95,6 +108,10 @@ export async function detectProject(root: string): Promise<Detected> {
       testCommand = `${at("uv.lock") ? "uv run " : at("poetry.lock") ? "poetry run " : ""}pytest --junitxml=junit.xml`;
       junitPath = "junit.xml";
     }
+    const run = at("uv.lock") ? "uv run " : at("poetry.lock") ? "poetry run " : "";
+    const pyproject = await read(join(root, "pyproject.toml"));
+    if (/^\[tool\.ruff[\].]/m.test(pyproject) || at("ruff.toml") || at(".ruff.toml")) lintCommand ||= `${run}ruff check .`;
+    if (/^\[tool\.mypy[\].]/m.test(pyproject) || at("mypy.ini")) typecheckCommand ||= `${run}mypy .`;
   }
 
   // ---- Rust / Go
@@ -102,12 +119,16 @@ export async function detectProject(root: string): Promise<Detected> {
     stack.push("Rust");
     setup.push("cargo fetch");
     testCommand ||= "cargo test";
+    lintCommand ||= "cargo clippy --all-targets -- -D warnings";
+    typecheckCommand ||= "cargo check --all-targets";
   }
   if (at("go.mod")) {
     stack.push("Go");
     setup.push("go mod download");
     testCommand ||= "go test ./...";
+    lintCommand ||= "go vet ./...";
+    typecheckCommand ||= "go build ./...";
   }
 
-  return { stack, setupCommand: setup.join(" && "), testCommand, junitPath };
+  return { stack, setupCommand: setup.join(" && "), testCommand, junitPath, lintCommand, typecheckCommand };
 }

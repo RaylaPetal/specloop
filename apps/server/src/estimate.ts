@@ -1,5 +1,5 @@
 // What a change will likely cost, from what the same phases cost earlier changes (same agent and model).
-import { AGENT_PHASES, type AgentPhase, type CostEstimate, type PipelineConfig } from "@specloop/shared";
+import { AGENT_PHASES, changePhases, type AgentPhase, type Change, type CostEstimate, type PipelineConfig } from "@specloop/shared";
 import type { Store } from "./store.js";
 
 /** Fewer finished changes than this in the project → use all projects' history for that phase. */
@@ -15,12 +15,12 @@ export function percentile(sorted: number[], p: number): number {
 }
 
 /**
- * The range a change would cost: per phase the 25th to 90th percentile of what that phase cost finished changes
- * (this project first, all projects below 3 samples), summed. Phases with no history at all are left out and named.
- * Null when no phase has any history.
+ * The range a change would cost: per agent step its type runs, the 25th to 90th percentile of what that step cost
+ * finished changes (this project first, all projects below 3 samples), summed. History is shared by all types.
+ * Steps with no history at all are left out and named. Null when no step has any history.
  */
-export function estimateCost(store: Store, projectId: string, pipeline: PipelineConfig, explore: boolean): CostEstimate | null {
-  const phases = AGENT_PHASES.filter((p) => p !== "explore" || explore) as AgentPhase[];
+export function estimateCost(store: Store, projectId: string, pipeline: PipelineConfig, change: Pick<Change, "type" | "explore">): CostEstimate | null {
+  const phases = changePhases(change).filter((p): p is AgentPhase => (AGENT_PHASES as readonly string[]).includes(p));
   let low = 0;
   let high = 0;
   const unknownPhases: AgentPhase[] = [];

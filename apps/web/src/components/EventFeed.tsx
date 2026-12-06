@@ -85,7 +85,7 @@ function PhaseGroup({ run, items, last, filtered }: { run: PhaseRun | undefined;
         <h4 className="sticky top-0 z-10 -mx-3 mb-0.5 border-b border-rule/70 bg-sheet/95 backdrop-blur">
           <button onClick={() => setOpen(!open)} className="flex w-full items-baseline gap-2 px-4 py-1.5 text-left text-sm hover:bg-rule/30" aria-expanded={show}>
             <ChevronRight size={14} className={cn("shrink-0 self-center text-ink-faint transition-transform", show && "rotate-90")} />
-            <span className="shrink-0 font-semibold">{PHASE_LABEL[run.phase as Phase]}</span>
+            <span className="shrink-0 font-semibold">{run.phase === "tests" && run.agent === "system" ? "Red-before-green check" : PHASE_LABEL[run.phase as Phase]}</span>
             {run.iteration > 0 && (run.phase === "implement" || run.phase === "verify" || run.phase === "review") && <span className="shrink-0 text-ink-soft">round {run.iteration}</span>}
             {run.status === "running" && <span className="text-xs text-draft">running</span>}
             {run.status === "failed" && <span className="text-xs text-fail">failed</span>}

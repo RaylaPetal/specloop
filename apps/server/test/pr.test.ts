@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -103,6 +103,8 @@ describe("push & open PR", () => {
     expect(prBody).toContain("## Acceptance tests");
     expect(prBody).toContain("Passed 3 of 3 consecutive full-suite runs");
     expect(prBody).toContain("## Decisions made by the agents");
+    // Not started from an issue: nothing to close.
+    expect(prBody).not.toContain("Closes");
 
     // New commit on the branch, push again → same PR, no second `gh pr create`.
     writeFileSync(join(done.worktreePath, "NOTES.md"), "follow-up\n");
@@ -112,6 +114,26 @@ describe("push & open PR", () => {
     expect(await again.json()).toMatchObject({ url: body.url, created: false });
     expect(await git(remote, ["rev-parse", `refs/heads/${done.branch}`])).toBe(await git(done.worktreePath, ["rev-parse", "HEAD"]));
     expect(calls().filter((a) => a[0] === "pr" && a[1] === "create")).toHaveLength(1);
+  }, 90_000);
+
+  it("closes the linked issue from the PR description", async () => {
+    const calls = installFakeGh();
+    rmSync(join(root, "gh-prs.json"), { force: true });
+    const store = new Store(openDb(":memory:"));
+    const engine = new Engine(store);
+    const app = api(store, engine);
+    const project = await seedDemo(store, join(root, "issue-repo"));
+    await git(root, ["init", "-q", "--bare", join(root, "issue-remote.git")]);
+    await git(project.repoPath, ["remote", "add", "origin", join(root, "issue-remote.git")]);
+    const row = newChangeRow(project, "Keep accents", "Keep accents in slugs", DEMO_PIPELINE, false, "feature", { number: 42, url: "https://github.com/acme/demo/issues/42" });
+    store.insertChange(row);
+    engine.enqueue(row.id);
+    await waitFor(store, row.id, ["done"]);
+    const before = calls().length;
+    expect((await app.request(`/api/changes/${row.id}/pr`, { method: "POST" })).status).toBe(200);
+    const create = calls().slice(before).find((a) => a[0] === "pr" && a[1] === "create")!;
+    const prBody = create[create.indexOf("--body") + 1];
+    expect(prBody).toMatch(/^## Summary\n\nCloses #42\n\n/);
   }, 90_000);
 
   it("explains a missing remote instead of failing opaquely", async () => {

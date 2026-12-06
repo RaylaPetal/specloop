@@ -107,7 +107,7 @@ describe("diff review comments", () => {
     const { call, store, change } = await finished("refuse");
     const r = await call("POST", "/review", { note: "just a note" });
     expect(r.status).toBe(409);
-    expect(r.json.error).toMatch(/at least one comment/);
+    expect(r.json.error).toMatch(/Add a comment to the diff or select a GitHub comment first/);
     await call("POST", "/comments", { file: "src/slugify.js", line: 1, lineText: "x", body: "y" });
     store.updateChange(change.id, { shippedAt: Date.now() });
     expect((await call("POST", "/review", {})).json.error).toMatch(/shipped/);
@@ -122,6 +122,51 @@ describe("diff review comments", () => {
     expect(done.status).toBe("done");
     expect(done.iteration).toBe(change.iteration + 1);
   }, 120_000);
+});
+
+describe("GitHub comments in a review round", () => {
+  const imported = [
+    { githubId: "comment:1", file: "src/slugify.js", line: 2, lineText: "  return s;", body: "Lowercase it", author: "ana", createdAt: 1 },
+    { githubId: "comment:2", file: "src/old.js", line: 0, lineText: "", body: "Why was this removed?", author: "bo", createdAt: 2 },
+    { githubId: "review:R1", file: "", line: 0, lineText: "", body: "Please add tests for empty input", author: "cy", createdAt: 3 },
+  ];
+
+  it("sends Specloop comments with the selected GitHub ones; the unselected one stays pending", async () => {
+    const { store, call, change } = await finished("github-round");
+    await call("POST", "/comments", { file: "src/slugify.js", line: 1, lineText: "export function slugify(s) {", body: "Trim the input first" });
+    expect(store.syncGithubComments(change.id, imported)).toBe(3);
+    const id = (g: string) => store.listComments(change.id).find((c) => c.githubId === g)!.id;
+    expect((await call("PATCH", `/comments/${id("comment:1")}`, { selected: true })).json.selected).toBe(true);
+    expect((await call("PATCH", `/comments/${id("review:R1")}`, { selected: true })).status).toBe(200);
+
+    const before = implementPrompts.length;
+    expect((await call("POST", "/review", { note: "Nearly there." })).status).toBe(200);
+    expect((await until(store, change.id, ["done", "failed", "needs_attention"])).status).toBe("done");
+    const prompt = implementPrompts.slice(before).find((p) => p.includes("The maintainer reviewed the code"))!;
+    expect(prompt).toContain("Nearly there.\n\nFrom @cy on the pull request:\nPlease add tests for empty input");
+    expect(prompt).toContain("### src/slugify.js:1\n> export function slugify(s) {\n\nTrim the input first");
+    expect(prompt).toContain("### src/slugify.js:2 (from @ana on GitHub)\n> return s;\n\nLowercase it");
+    expect(prompt).not.toContain("Why was this removed?");
+
+    const rounds = Object.fromEntries(store.listComments(change.id).map((c) => [c.githubId || c.body, [c.round, c.selected]]));
+    expect(rounds).toEqual({ "Trim the input first": [1, true], "comment:1": [1, true], "review:R1": [1, true], "comment:2": [null, false] });
+
+    // The next check finds the same comments on GitHub: the sent ones aren't offered again.
+    expect(store.syncGithubComments(change.id, imported.map((c) => ({ ...c, body: `${c.body} (edited)` })))).toBe(0);
+    const after = store.listComments(change.id);
+    expect(after).toHaveLength(4);
+    expect(after.find((c) => c.githubId === "comment:1")).toMatchObject({ round: 1, body: "Lowercase it" });
+    expect(after.find((c) => c.githubId === "comment:2")).toMatchObject({ round: null, body: "Why was this removed? (edited)" });
+  }, 120_000);
+
+  it("refuses to send when only unselected GitHub comments are pending", async () => {
+    const { store, call, change } = await finished("github-unselected");
+    store.syncGithubComments(change.id, imported);
+    const r = await call("POST", "/review", { note: "x" });
+    expect(r.status).toBe(409);
+    expect(r.json.error).toBe("Add a comment to the diff or select a GitHub comment first");
+    expect(store.listComments(change.id).every((c) => c.round === null)).toBe(true);
+  }, 90_000);
 });
 
 describe("locked tests in a review round", () => {
@@ -148,5 +193,17 @@ describe("review feedback in the implement prompt", () => {
     ]);
     expect(fb).toBe("Overall fine.\n\n### a.ts:4\n> const x = 1;\n\nName this\n\n### b.ts:9\n> (empty line)\n\nWhy?");
     expect(reviewFeedback("  ", [{ file: "a.ts", line: 1, lineText: "x", body: "y" }])).toBe("### a.ts:1\n> x\n\ny");
+  });
+
+  it("puts GitHub summaries after the note, names GitHub authors, and gives file comments no line", () => {
+    const fb = reviewFeedback("My note.", [
+      { file: "a.ts", line: 4, lineText: "  const x = 1;", body: "Name this", source: "specloop", author: "" },
+      { file: "b.ts", line: 0, lineText: "", body: "Split this file", source: "github", author: "ana" },
+      { file: "", line: 0, lineText: "", body: "Add tests for empty input", source: "github", author: "bo" },
+      { file: "c.ts", line: 7, lineText: "return 1;", body: "Why 1?", source: "github", author: "ana" },
+    ]);
+    expect(fb).toBe(
+      "My note.\n\nFrom @bo on the pull request:\nAdd tests for empty input\n\n### a.ts:4\n> const x = 1;\n\nName this\n\n### b.ts (from @ana on GitHub)\n\nSplit this file\n\n### c.ts:7 (from @ana on GitHub)\n> return 1;\n\nWhy 1?",
+    );
   });
 });
