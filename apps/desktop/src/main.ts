@@ -3,7 +3,7 @@ import { createWriteStream, existsSync, mkdirSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { format } from "node:util";
-import { hasGit, loadShellEnv, provideNodeFallback } from "./env.js";
+import { hasGit, loadShellEnv, provideNodeFallback, provideNpmFallback } from "./env.js";
 import { checkForUpdatesNow, startUpdater } from "./updater.js";
 
 const APP_DIR = dirname(fileURLToPath(import.meta.url));
@@ -44,6 +44,7 @@ async function boot() {
   logToFile();
   loadShellEnv();
   provideNodeFallback(join(app.getPath("userData"), "bin"));
+  if (provideNpmFallback(join(app.getPath("userData"), "bin"), APP_DIR)) console.log("No npm on PATH: using the npm bundled with Specloop");
   // Read by the server's modules when they load, so set before importing them.
   process.env.SPECLOOP_DATA ??= join(app.getPath("userData"), "data");
   process.env.SPECLOOP_WEB_DIST ??= join(APP_DIR, "web");

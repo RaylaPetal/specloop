@@ -363,6 +363,20 @@ export interface Project {
 export const TOOL_IDS = ["openspec", "codegraph", "rtk", "context7"] as const;
 export type ToolId = (typeof TOOL_IDS)[number];
 
+/** A program Specloop relies on from this computer (Settings → This computer, and the welcome guide). */
+export interface MachineCheck {
+  id: "git" | "npm" | "gh" | "cargo";
+  label: string;
+  /** What Specloop uses it for. */
+  purpose: string;
+  required: boolean;
+  found: boolean;
+  /** Where it was found, or "bundled with Specloop". */
+  detail: string;
+  /** How to get it, when it's missing. */
+  fix: string;
+}
+
 export interface ToolStatus {
   id: ToolId;
   label: string;

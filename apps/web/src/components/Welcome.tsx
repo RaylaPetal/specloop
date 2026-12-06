@@ -3,7 +3,7 @@ import { useQuery } from "@tanstack/react-query";
 import type { AgentAvailability } from "@specloop/shared";
 import { Check, CheckCircle2, Circle, Copy, Sparkles } from "lucide-react";
 import { api } from "../api";
-import { DemoButton } from "./Setup";
+import { DemoButton, MachinePanel } from "./Setup";
 import { cn } from "./ui";
 
 const KEY = "specloop.welcome.dismissed";
@@ -109,6 +109,9 @@ export function Welcome() {
         {AGENTS.map((a) => (
           <AgentCard key={a.id} a={a} status={agents.find((s) => s.agent === a.id)} />
         ))}
+      </div>
+      <div className="px-6 empty:hidden [&:has(ul)]:pb-4">
+        <MachinePanel missingOnly />
       </div>
       <footer className="flex flex-wrap items-center gap-3 border-t border-rule px-6 py-4">
         <p className="mr-auto text-sm text-ink-soft">Want to see the whole flow first? The demo uses a scripted agent and spends no tokens.</p>

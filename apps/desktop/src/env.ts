@@ -1,5 +1,5 @@
 import { execFileSync } from "node:child_process";
-import { chmodSync, mkdirSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, writeFileSync } from "node:fs";
 import { delimiter, join } from "node:path";
 
 /**
@@ -57,6 +57,41 @@ export function provideNodeFallback(binDir: string) {
     chmodSync(shim, 0o755);
   }
   process.env.PATH = [process.env.PATH, binDir].filter(Boolean).join(delimiter);
+}
+
+/** Whether a command is on PATH (`which` / `where`). */
+function onPath(cmd: string): boolean {
+  try {
+    execFileSync(process.platform === "win32" ? "where" : "which", [cmd], { stdio: "ignore", timeout: 5000 });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Project setup installs OpenSpec, CodeGraph and Context7 with npm. When the machine has none, provide the npm
+ * bundled with the app (in `appDir/node_modules/npm`), run by Electron's Node, as `npm` / `npx` shims placed last on
+ * PATH so a real install always wins. Returns whether the bundled npm is in use.
+ */
+export function provideNpmFallback(binDir: string, appDir: string): boolean {
+  if (onPath("npm")) return false;
+  const cli = (name: string) => join(appDir, "node_modules", "npm", "bin", `${name}-cli.js`);
+  if (!existsSync(cli("npm"))) return false;
+  mkdirSync(binDir, { recursive: true });
+  for (const name of ["npm", "npx"]) {
+    if (process.platform === "win32") {
+      writeFileSync(join(binDir, `${name}.cmd`), `@echo off\r\nset ELECTRON_RUN_AS_NODE=1\r\n"${process.execPath}" "${cli(name)}" %*\r\n`);
+    } else {
+      const shim = join(binDir, name);
+      writeFileSync(shim, `#!/bin/sh\nELECTRON_RUN_AS_NODE=1 exec "${process.execPath}" "${cli(name)}" "$@"\n`);
+      chmodSync(shim, 0o755);
+    }
+  }
+  const parts = (process.env.PATH ?? "").split(delimiter).filter(Boolean);
+  if (!parts.includes(binDir)) process.env.PATH = [...parts, binDir].join(delimiter);
+  process.env.SPECLOOP_BUNDLED_NPM = "1";
+  return true;
 }
 
 export function hasGit(): boolean {

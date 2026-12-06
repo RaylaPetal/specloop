@@ -1,4 +1,10 @@
 import { spawn } from "node:child_process";
+// Starts `.cmd`/`.bat` programs on Windows (npm, openspec, code…), which child_process can't run without a shell,
+// quoting each argument safely. Elsewhere it is child_process.spawn.
+import crossSpawn from "cross-spawn";
+
+/** Like child_process.spawn (same signature), but also starts `.cmd`/`.bat` programs on Windows. */
+export const spawnProgram = crossSpawn as unknown as typeof spawn;
 
 export interface ShellResult {
   code: number;
@@ -72,7 +78,7 @@ export function sh(
  */
 export function exec(cmd: string, args: string[], opts: { cwd: string; timeoutMs?: number; env?: NodeJS.ProcessEnv }): Promise<string> {
   return new Promise((resolve, reject) => {
-    const child = spawn(cmd, args, {
+    const child = spawnProgram(cmd, args, {
       cwd: opts.cwd,
       env: { ...process.env, GIT_TERMINAL_PROMPT: "0", GH_PROMPT_DISABLED: "1", ...opts.env },
       stdio: ["ignore", "pipe", "pipe"],
@@ -100,6 +106,7 @@ export function exec(cmd: string, args: string[], opts: { cwd: string; timeoutMs
     });
   });
 }
+
 
 /** Run git with argv (no shell interpolation). Throws on non-zero exit. */
 export function git(cwd: string, args: string[], timeoutMs?: number): Promise<string> {

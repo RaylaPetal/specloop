@@ -61,6 +61,9 @@ const versionOf = (dir, name) => JSON.parse(readFileSync(join(dir, "node_modules
 const dependencies = Object.fromEntries([
   ...EXTERNAL.map((n) => [n, versionOf(serverDir, n)]),
   ...DESKTOP_EXTERNAL.map((n) => [n, versionOf(desktop, n)]),
+  // Not loaded by the app: run through Electron's Node when the machine has no npm, so setup can still install
+  // OpenSpec and the other tools. The npm this app is built with.
+  ["npm", execSync("npm --version", { env: cleanEnv }).toString().trim()],
 ]);
 
 writeFileSync(

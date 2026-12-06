@@ -7,7 +7,7 @@ import { api, type ProjectInput } from "../api";
 import { OpenButton } from "../components/OpenButton";
 import { PipelineEditor } from "../components/PipelineEditor";
 import { selectProject } from "../selectedProject";
-import { DemoButton, SetupProgress } from "../components/Setup";
+import { DemoButton, MissingPrereqs, SetupProgress } from "../components/Setup";
 import { Button, cn, Dialog, Empty, Field, Input, Select, Textarea } from "../components/ui";
 
 export function Projects() {
@@ -33,6 +33,7 @@ export function Projects() {
           </Button>
         </div>
       </header>
+      <MissingPrereqs />
       {!projects.length && <Empty title="No projects yet">Add the path to a git repository on this machine. Setup does the rest.</Empty>}
       <ul className="space-y-3">
         {projects.map((p) => (

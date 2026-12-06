@@ -1,5 +1,5 @@
 import { query, type HookCallback, type HookJSONOutput, type SDKMessage } from "@anthropic-ai/claude-agent-sdk";
-import { spawn } from "node:child_process";
+import { spawnProgram } from "../shell.js";
 import { existsSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
@@ -38,7 +38,7 @@ function summarizeToolInput(name: string, input: Record<string, unknown>): strin
  */
 const rtkHook: HookCallback = (input, _id, { signal }) =>
   new Promise<HookJSONOutput>((resolve) => {
-    const child = spawn("rtk", ["hook", "claude"], { stdio: ["pipe", "pipe", "ignore"], signal });
+    const child = spawnProgram("rtk", ["hook", "claude"], { stdio: ["pipe", "pipe", "ignore"], signal });
     let out = "";
     child.stdout.on("data", (d) => (out += d));
     child.on("error", () => resolve({}));

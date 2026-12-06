@@ -53,7 +53,8 @@ What the app does differently from `pnpm start`:
   macOS, `%APPDATA%/Specloop` on Windows); **File → Open data folder / Open logs** in the menu;
 - **View → Inbox** (Ctrl+I, Cmd+I on macOS) opens the inbox, **View → Insights** the Insights page and **View → Specs** the Specs page;
 - it loads PATH from your login shell, since apps started from a menu don't get it (so `git`, `dotnet`, `gh` and
-  nvm's `node` are found), and falls back to Electron's own Node when there is no `node` at all;
+  nvm's `node` are found), and falls back to Electron's own Node when there is no `node` at all, and to the npm
+  bundled with the app when there is no `npm` (so project setup can install its tools on a machine without Node.js);
 - it refuses to start without Git, with a link to install it;
 - closing the window while changes run keeps them running in the tray; quitting asks first, and running changes
   resume from their current step next time;
@@ -65,8 +66,8 @@ What the app does differently from `pnpm start`:
 
 Unsigned builds work, but macOS and Windows warn on first launch: on macOS right-click the app and choose **Open**
 (or `xattr -cr /Applications/Specloop.app`); on Windows choose **More info → Run anyway**. To sign, add the
-certificate secrets listed in the workflow. Windows support is untested: test and setup commands run through
-`cmd.exe` there.
+certificate secrets listed in the workflow. Windows support is lightly tested: test and setup commands run through
+`cmd.exe` there, and `.cmd` programs such as `npm`, `openspec` and `code` are started through it too.
 
 `SPECLOOP_SMOKE_TEST=1 ./Specloop.AppImage` checks a build without opening a window (UI served, database, both
 agents' executables start) and exits non-zero on failure; CI runs it on Linux.
@@ -86,6 +87,10 @@ Adding a project runs a setup in the background (rerun it any time from the proj
    [Context7](https://github.com/upstash/context7). They are wired into Specloop's agent sessions only:
    CodeGraph and Context7 as MCP servers for Claude and Codex, RTK as a Bash hook for Claude and as
    instructions for Codex. Your `~/.claude` and `~/.codex` configuration is not modified. See Settings → AI tools.
+   The npm tools are installed into Specloop's own folder (`<data>/tools`, with `npm install --prefix`), not
+   globally, so no administrator rights or `sudo` are needed and your global packages are left alone; a copy you
+   installed yourself is used first. **Settings → This computer** (and a warning on the Projects page) shows
+   whether Git, npm, the GitHub CLI and Rust are found, and how to get what's missing.
 3. **OpenSpec**: `openspec init --tools claude,codex` on a `specloop/setup` branch (in its own worktree), with the
    detected stack written to `openspec/config.yaml` as project context.
 4. **PR**: pushes the branch and opens a PR with `gh`. Without a remote or `gh`, merge `specloop/setup` locally.

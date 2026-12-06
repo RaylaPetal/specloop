@@ -4,7 +4,7 @@ import { Link } from "@tanstack/react-router";
 import { DEFAULT_PIPELINE, type PipelineConfig } from "@specloop/shared";
 import { api, type LimitKey, type Limits } from "../api";
 import { PipelineEditor } from "../components/PipelineEditor";
-import { ToolsPanel } from "../components/Setup";
+import { MachinePanel, ToolsPanel } from "../components/Setup";
 import { ThemeSelect } from "../components/ThemeSelect";
 import { AGENT_LABEL } from "../components/status";
 import { Button, cn, Field, Input } from "../components/ui";
@@ -62,6 +62,9 @@ export function Settings() {
           Installed on this machine and wired into Specloop's agent sessions only. Your own Claude Code and Codex configuration is not changed.
         </p>
         <ToolsPanel />
+        <h3 className="mt-5 mb-1 text-sm font-semibold">This computer</h3>
+        <p className="mb-1 text-sm text-ink-soft">Programs Specloop uses from your machine. It checks again every few seconds.</p>
+        <MachinePanel />
       </section>
 
       <RunLimits />

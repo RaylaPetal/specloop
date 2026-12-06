@@ -24,6 +24,7 @@ import type {
   ModelCatalog,
   ProjectSpecs,
   ToolId,
+  MachineCheck,
   ToolStatus,
 } from "@specloop/shared";
 
@@ -68,6 +69,7 @@ export const api = {
   updateProject: (id: string, p: Partial<ProjectInput>) => req<Project>("PATCH", `/projects/${id}`, p),
   deleteProject: (id: string) => req("DELETE", `/projects/${id}`),
   rerunSetup: (id: string) => req<Project>("POST", `/projects/${id}/setup`),
+  system: () => req<MachineCheck[]>("GET", "/system"),
   tools: (fresh = false) => req<ToolStatus[]>("GET", `/tools${fresh ? "?fresh=1" : ""}`),
   installTool: (id: ToolId) => req<ToolStatus>("POST", `/tools/${id}/install`),
   demo: () => req<{ projectId: string; changeId: string }>("POST", "/demo"),

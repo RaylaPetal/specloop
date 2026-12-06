@@ -1,6 +1,6 @@
 import { useNavigate } from "@tanstack/react-router";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import type { ProjectSetup, SetupStep, ToolStatus } from "@specloop/shared";
+import type { MachineCheck, ProjectSetup, SetupStep, ToolStatus } from "@specloop/shared";
 import { Check, CircleDashed, ExternalLink, FlaskConical, Loader2, MinusCircle, X } from "lucide-react";
 import { api } from "../api";
 import { selectProject } from "../selectedProject";
@@ -43,6 +43,42 @@ export function SetupProgress({ setup }: { setup: ProjectSetup }) {
 }
 
 /** Installed state of the AI tools, with install buttons. */
+/** The programs Specloop needs from this computer, with how to get the missing ones. */
+export function MachinePanel({ missingOnly = false }: { missingOnly?: boolean }) {
+  const { data = [] } = useQuery({ queryKey: ["system"], queryFn: api.system, refetchInterval: 15_000 });
+  const shown: MachineCheck[] = missingOnly ? data.filter((m) => m.required && !m.found) : data;
+  if (!shown.length) return null;
+  return (
+    <ul className="divide-y divide-rule">
+      {shown.map((m) => (
+        <li key={m.id} className="flex items-start gap-3 py-2.5 text-sm">
+          <span className={cn("mt-1.5 h-2.5 w-2.5 shrink-0 rounded-full", m.found ? "bg-pass" : m.required ? "bg-fail" : "bg-rule-strong")} />
+          <div className="min-w-0 flex-1">
+            <p className="font-medium">
+              {m.label} {m.found && <span className="break-all font-normal text-ink-faint">{m.detail}</span>}
+              {m.required && !m.found && <span className="ml-2 rounded bg-fail/15 px-1.5 text-[11px] font-normal text-fail">missing</span>}
+            </p>
+            <p className="text-ink-soft">{m.purpose}</p>
+            {!m.found && <p className="mt-1 text-xs text-ink-faint">{m.fix}</p>}
+          </div>
+        </li>
+      ))}
+    </ul>
+  );
+}
+
+/** A warning above the project list when something project setup needs is missing from this computer. */
+export function MissingPrereqs() {
+  const { data = [] } = useQuery({ queryKey: ["system"], queryFn: api.system, refetchInterval: 15_000 });
+  if (!data.some((m) => m.required && !m.found)) return null;
+  return (
+    <div className="mb-5 rounded-xl border border-fail/40 bg-sheet px-5 py-3">
+      <p className="text-sm font-medium">Project setup needs something this computer doesn't have</p>
+      <MachinePanel missingOnly />
+    </div>
+  );
+}
+
 export function ToolsPanel() {
   const qc = useQueryClient();
   const { data: tools = [], isFetching } = useQuery({ queryKey: ["tools"], queryFn: () => api.tools(true) });

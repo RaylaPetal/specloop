@@ -1,7 +1,6 @@
 import { Hono } from "hono";
 import { streamSSE } from "hono/streaming";
 import { z } from "zod";
-import { spawn } from "node:child_process";
 import { existsSync } from "node:fs";
 import { lstat, readdir, readFile, rm } from "node:fs/promises";
 import { basename, isAbsolute, join, normalize, resolve } from "node:path";
@@ -28,7 +27,7 @@ import { branchOf, newChangeRow, type Engine } from "./engine.js";
 import { modelCatalog } from "./models.js";
 import { DATA_DIR, WORKTREES_DIR } from "./paths.js";
 import { isSetupRunning, startSetup } from "./setup.js";
-import { installTool, toolStatus } from "./tools.js";
+import { installTool, machineStatus, toolStatus } from "./tools.js";
 import { PrError, pushAndOpenPr } from "./pr.js";
 import { commentOnIssue, getIssue, listIssues } from "./github.js";
 import { applyToBase } from "./merge.js";
@@ -40,7 +39,7 @@ import { estimateCost } from "./estimate.js";
 import { buildInbox } from "./inbox.js";
 import { computeInsights } from "./insights.js";
 import { envName, LIMIT_KEYS, LIMIT_MAX, LIMIT_MIN, readLimits } from "./limits.js";
-import { git } from "./shell.js";
+import { git, spawnProgram } from "./shell.js";
 import type { Store } from "./store.js";
 import type { Change } from "@specloop/shared";
 
@@ -139,6 +138,7 @@ export function api(store: Store, engine: Engine, delivery?: DeliveryWatcher) {
   });
 
   // ---- AI tools
+  app.get("/system", (c) => c.json(machineStatus()));
   app.get("/tools", async (c) => c.json(await toolStatus(c.req.query("fresh") === "1")));
   app.post("/tools/:id/install", async (c) => {
     const id = z.enum(TOOL_IDS).parse(c.req.param("id"));
@@ -644,7 +644,7 @@ export function api(store: Store, engine: Engine, delivery?: DeliveryWatcher) {
  */
 function launchEditor(cmd: string, args: string[], graceMs = 5000): Promise<{ ok: true } | { ok: false; error: string }> {
   return new Promise((resolveLaunch) => {
-    const child = spawn(cmd, args, { detached: true, stdio: ["ignore", "ignore", "pipe"] });
+    const child = spawnProgram(cmd, args, { detached: true, stdio: ["ignore", "ignore", "pipe"] });
     let stderr = "";
     let settled = false;
     const done = (r: { ok: true } | { ok: false; error: string }) => {

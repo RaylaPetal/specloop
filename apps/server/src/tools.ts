@@ -1,6 +1,44 @@
-import { presetOf, TOOL_IDS, type AgentPhase, type ChangeType, type ToolId, type ToolStatus } from "@specloop/shared";
+import { presetOf, TOOL_IDS, type AgentPhase, type ChangeType, type MachineCheck, type ToolId, type ToolStatus } from "@specloop/shared";
+import { existsSync, mkdirSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
+import { delimiter, join } from "node:path";
+import { TOOLS_BIN, TOOLS_DIR } from "./paths.js";
 import { exec } from "./shell.js";
+
+/**
+ * Puts the folder Specloop installs its tools into on PATH, after the user's own entries so a tool they installed
+ * themselves wins. Done once when this module loads, so setup, agent sessions and `openspec` calls all see it.
+ */
+function useToolsBin() {
+  const parts = (process.env.PATH ?? "").split(delimiter).filter(Boolean);
+  if (!parts.includes(TOOLS_BIN)) process.env.PATH = [...parts, TOOLS_BIN].join(delimiter);
+}
+useToolsBin();
+
+/** The full path of an executable on PATH, or null. Looks at files only, so it never starts the program. */
+export function findOnPath(cmd: string): string | null {
+  const win = process.platform === "win32";
+  const exts = win ? (process.env.PATHEXT || ".COM;.EXE;.BAT;.CMD").split(";").filter(Boolean) : [""];
+  for (const dir of (process.env.PATH ?? "").split(delimiter)) {
+    if (!dir) continue;
+    for (const ext of exts) {
+      const p = join(dir, cmd + ext);
+      if (existsSync(p)) return p;
+    }
+  }
+  return null;
+}
+
+const NO_NPM = "npm was not found. Install Node.js (it includes npm) from https://nodejs.org, then run setup again";
+
+/**
+ * Installs an npm package into Specloop's own tools folder (`npm install --prefix`): no global install, so no sudo
+ * and the user's global packages are left alone. The desktop app supplies a bundled npm when the machine has none.
+ */
+const npmInstall = (pkg: string) => async (): Promise<[string, string[]] | null> => {
+  if (!findOnPath("npm")) return null;
+  return ["npm", ["install", "--prefix", TOOLS_DIR, "--no-audit", "--no-fund", "--loglevel=error", `${pkg}@latest`]];
+};
 
 /**
  * AI tooling Specloop installs on this machine and wires into its own agent sessions only:
@@ -11,7 +49,9 @@ interface ToolDef {
   purpose: string;
   required: boolean;
   /** argv that prints a version (exit 0) when the tool is installed. */
-  probe: [string, string[]];
+  probe?: [string, string[]];
+  /** For a tool that can't be asked for its version without starting it: installed when this command is on PATH. */
+  locate?: { cmd: string; pkg: string };
   /** Validates the probe output, to catch a different program with the same name. */
   looksRight?: (out: string) => boolean;
   install: () => Promise<[string, string[]] | null>;
@@ -26,16 +66,16 @@ const TOOLS: Record<ToolId, ToolDef> = {
     purpose: "Spec format and CLI for proposal, specs, design and tasks; validates and archives changes",
     required: true,
     probe: ["openspec", ["--version"]],
-    install: async () => ["npm", ["install", "-g", "@fission-ai/openspec@latest"]],
-    installHint: "npm install -g @fission-ai/openspec@latest",
+    install: npmInstall("@fission-ai/openspec"),
+    installHint: `${NO_NPM}, or install it yourself: npm install -g @fission-ai/openspec@latest`,
   },
   codegraph: {
     label: "CodeGraph",
     purpose: "Pre-indexed code graph over MCP: symbols, callers, impact, so agents explore with fewer tool calls",
     required: false,
     probe: ["codegraph", ["--version"]],
-    install: async () => ["npm", ["install", "-g", "@colbymchenry/codegraph@latest"]],
-    installHint: "npm install -g @colbymchenry/codegraph@latest",
+    install: npmInstall("@colbymchenry/codegraph"),
+    installHint: `${NO_NPM}, or install it yourself: npm install -g @colbymchenry/codegraph@latest`,
   },
   rtk: {
     label: "RTK",
@@ -51,15 +91,20 @@ const TOOLS: Record<ToolId, ToolDef> = {
     label: "Context7",
     purpose: "Up-to-date library and framework docs over MCP",
     required: false,
-    probe: ["npm", ["ls", "-g", "--depth=0", "@upstash/context7-mcp"]],
-    looksRight: (out) => out.includes("@upstash/context7-mcp@"),
-    install: async () => ["npm", ["install", "-g", "@upstash/context7-mcp@latest"]],
-    installHint: "npm install -g @upstash/context7-mcp@latest",
+    // Run without arguments it starts serving, so it's found by its command instead (no npm needed).
+    locate: { cmd: "context7-mcp", pkg: "@upstash/context7-mcp" },
+    install: npmInstall("@upstash/context7-mcp"),
+    installHint: `${NO_NPM}, or install it yourself: npm install -g @upstash/context7-mcp@latest`,
   },
 };
 
 async function probe(id: ToolId): Promise<{ installed: boolean; version: string }> {
   const t = TOOLS[id];
+  if (t.locate) {
+    if (!findOnPath(t.locate.cmd)) return { installed: false, version: "" };
+    return { installed: true, version: packageVersion(t.locate.pkg) };
+  }
+  if (!t.probe) return { installed: false, version: "" };
   try {
     const out = await exec(t.probe[0], t.probe[1], { cwd: homedir(), timeoutMs: 20_000 });
     if (t.looksRight && !t.looksRight(out)) return { installed: false, version: "" };
@@ -68,6 +113,30 @@ async function probe(id: ToolId): Promise<{ installed: boolean; version: string 
   } catch {
     return { installed: false, version: "" };
   }
+}
+
+/** The version of a package in Specloop's tools folder, or "" when it was installed elsewhere. */
+function packageVersion(pkg: string): string {
+  try {
+    return (JSON.parse(readFileSync(join(TOOLS_DIR, "node_modules", pkg, "package.json"), "utf8")) as { version?: string }).version ?? "";
+  } catch {
+    return "";
+  }
+}
+
+/** The programs Specloop needs from this computer. Looks at PATH only, so it is instant and starts nothing. */
+export function machineStatus(): MachineCheck[] {
+  const check = (id: MachineCheck["id"], label: string, purpose: string, required: boolean, fix: string): MachineCheck => {
+    const path = findOnPath(id);
+    const bundled = id === "npm" && !!path && process.env.SPECLOOP_BUNDLED_NPM === "1";
+    return { id, label, purpose, required, found: !!path, detail: bundled ? "bundled with Specloop" : (path ?? ""), fix };
+  };
+  return [
+    check("git", "Git", "Branches and worktrees for every change", true, "Install Git from https://git-scm.com/downloads, then restart Specloop"),
+    check("npm", "npm", "Installs OpenSpec, CodeGraph and Context7 during project setup", true, "Install Node.js (it includes npm) from https://nodejs.org, then restart Specloop"),
+    check("gh", "GitHub CLI", "Pull requests and GitHub issues (optional)", false, "Install it from https://cli.github.com, then run gh auth login"),
+    check("cargo", "Rust (cargo)", "Installs RTK (optional)", false, "Install Rust from https://rustup.rs"),
+  ];
 }
 
 let cache: { at: number; list: ToolStatus[] } | null = null;
@@ -105,6 +174,7 @@ export function installTool(id: ToolId): Promise<ToolStatus> {
     if (process.env.SPECLOOP_SKIP_TOOL_INSTALL) throw new Error(`Not installing ${TOOLS[id].label} (SPECLOOP_SKIP_TOOL_INSTALL is set)`);
     const cmd = await TOOLS[id].install();
     if (!cmd) throw new Error(`Can't install ${TOOLS[id].label} automatically. ${TOOLS[id].installHint}`);
+    mkdirSync(TOOLS_DIR, { recursive: true });
     await exec(cmd[0], cmd[1], { cwd: homedir(), timeoutMs: 15 * 60_000 });
     const after = (await toolStatus(true)).find((t) => t.id === id)!;
     if (!after.installed) throw new Error(`${TOOLS[id].label} installed but still not found on PATH`);
@@ -129,19 +199,27 @@ export const DOCS_PHASES = new Set<string>(["design", "tests", "implement"]);
 /** Whether a step of this change type gets library docs: the docs phases, plus the ones its type adds. */
 export const wantsDocs = (type: ChangeType, phase: AgentPhase) => DOCS_PHASES.has(phase) || presetOf(type).docsPhases.includes(phase);
 
+/**
+ * An MCP server started by the agent. npm installs these tools as `.cmd` launchers on Windows, which the agents
+ * can't start directly, so they go through `cmd /c` there.
+ */
+function mcpCommand(command: string, args: string[]): { command: string; args: string[] } {
+  return process.platform === "win32" ? { command: "cmd", args: ["/c", command, ...args] } : { command, args };
+}
+
 /** Tools for one agent session working in `cwd`. Only installed tools are wired in. `docs` overrides the phase rule. */
 export async function sessionTools(cwd: string, phase?: string, docs?: boolean): Promise<SessionTools> {
   const installed = new Set((await toolStatus()).filter((t) => t.installed).map((t) => t.id));
   const mcpServers: SessionTools["mcpServers"] = {};
   const notes: string[] = [];
   if (installed.has("codegraph")) {
-    mcpServers.codegraph = { command: "codegraph", args: ["serve", "--mcp", "--path", cwd, "--no-telemetry"] };
+    mcpServers.codegraph = mcpCommand("codegraph", ["serve", "--mcp", "--path", cwd, "--no-telemetry"]);
     notes.push(
       "- `codegraph` MCP server: this repo is pre-indexed. Prefer its tools (explore, node, callers, impact) over repeated grep/read to find code and understand call paths.",
     );
   }
   if (installed.has("context7") && (docs ?? (!phase || DOCS_PHASES.has(phase)))) {
-    mcpServers.context7 = { command: "context7-mcp", args: [] };
+    mcpServers.context7 = mcpCommand("context7-mcp", []);
     notes.push("- `context7` MCP server: fetch current docs for any library or framework API you are not certain about, instead of guessing.");
   }
   if (installed.has("rtk")) {
