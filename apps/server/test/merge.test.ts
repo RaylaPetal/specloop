@@ -80,4 +80,48 @@ describe("apply to the base branch, uncommitted", () => {
     expect(await git(project.repoPath, ["status", "--porcelain"])).toBe("");
     expect(store.getChange(change.id)!.appliedCommit).toBe("");
   }, 90_000);
+
+  it("keeps files made by setup and test commands out of the change, so a checkout that has them still applies", async () => {
+    const store = new Store(openDb(":memory:"));
+    const engine = new Engine(store);
+    const app = api(store, engine);
+    const project = await seedDemo(store, join(process.env.SPECLOOP_DATA!, "lockfile"));
+    // Like `dotnet restore` with NuGet lock files on: setup writes a lock file the repository doesn't track.
+    store.updateProject(project.id, { setupCommand: `node -e "require('fs').writeFileSync('packages.lock.json', '{\\"from\\":\\"worktree\\"}')"` });
+    const change = await runToDone(store, engine, project.id);
+    expect(change.status).toBe("done");
+
+    const tracked = await git(project.repoPath, ["ls-tree", "-r", "--name-only", change.branch]);
+    expect(tracked.split("\n")).not.toContain("packages.lock.json");
+    expect(tracked.split("\n")).toContain("src/slugify.js");
+    expect(store.getChangeRow(change.id)!.state.generated).toContain("packages.lock.json");
+
+    // The maintainer's own restore made one too, with other content.
+    writeFileSync(join(project.repoPath, "packages.lock.json"), '{"from":"checkout"}');
+    const res = await app.request(`/api/changes/${change.id}/apply`, { method: "POST" });
+    expect(res.status).toBe(200);
+    expect(readFileSync(join(project.repoPath, "packages.lock.json"), "utf8")).toBe('{"from":"checkout"}');
+  }, 90_000);
+
+  it("replaces an identical untracked copy of a file the change adds, and refuses a different one", async () => {
+    const store = new Store(openDb(":memory:"));
+    const engine = new Engine(store);
+    const app = api(store, engine);
+    const project = await seedDemo(store, join(process.env.SPECLOOP_DATA!, "untracked"));
+    const change = await runToDone(store, engine, project.id);
+    const added = await git(project.repoPath, ["show", `${change.branch}:src/slugify.js`]);
+    const target = join(project.repoPath, "src/slugify.js");
+
+    writeFileSync(target, "// my own draft\n");
+    const refused = await app.request(`/api/changes/${change.id}/apply`, { method: "POST" });
+    expect(refused.status).toBe(409);
+    expect(((await refused.json()) as { error: string }).error).toContain("src/slugify.js");
+    expect(readFileSync(target, "utf8")).toBe("// my own draft\n");
+    expect(await git(project.repoPath, ["diff", "--cached", "--name-only"])).toBe("");
+
+    writeFileSync(target, `${added}\n`);
+    const res = await app.request(`/api/changes/${change.id}/apply`, { method: "POST" });
+    expect(res.status).toBe(200);
+    expect(await git(project.repoPath, ["status", "--porcelain"])).toContain("A  src/slugify.js");
+  }, 90_000);
 });

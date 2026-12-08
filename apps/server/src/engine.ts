@@ -58,6 +58,7 @@ import {
 } from "./openspec.js";
 import { SETUP_BRANCH } from "./setup.js";
 import { behindBase } from "./sync.js";
+import { leftovers, worktreeEdits } from "./worktree.js";
 import { relatedCapabilities } from "./specs.js";
 import { readLimits } from "./limits.js";
 import { buildPrompt, changeDir, reviewFeedback, SYSTEM_PROMPT, type ParentContext } from "./prompts.js";
@@ -274,7 +275,7 @@ export class Engine {
     if (!file.endsWith(".md") || !isInside(dir, path) || !existsSync(path)) throw new Error(`Not a document of this change: ${file}`);
     await writeFile(path, content.endsWith("\n") ? content : content + "\n");
     if (!(await git(change.worktreePath, ["status", "--porcelain", "--", path]))) return;
-    await this.commit(change.worktreePath, `specloop(${change.slug}): ${file} edited by the maintainer`);
+    await this.commit(id, `specloop(${change.slug}): ${file} edited by the maintainer`);
     await this.syncSpecs(id);
     this.log(id, "file", `You edited ${file}`);
   }
@@ -430,13 +431,8 @@ export class Engine {
       await mkdir(DOCS_DIR, { recursive: true });
       await cp(docs, keep, { recursive: true });
     }
-    // Specloop's own leftovers (test reports, the CodeGraph index) don't count as the maintainer's edits.
-    const ours = [state.junitPath || project.junitPath, ".codegraph/", ".specloop-results/"].filter(Boolean).map((p) => toPosix(p).replace(/^\.\//, ""));
-    const kept = (await git(wt, ["status", "--porcelain"]))
-      .split("\n")
-      .filter(Boolean)
-      .map((l) => l.slice(3))
-      .filter((f) => !ours.some((p) => f === p || f.startsWith(p.endsWith("/") ? p : `${p}/`)) && !f.startsWith("openspec/"));
+    // Specloop's own leftovers (test reports, the CodeGraph index, files its commands made) aren't the maintainer's edits.
+    const kept = await worktreeEdits(wt, leftovers(state, project));
     if (kept.length) {
       this.log(id, "warning", "Kept the worktree: it has uncommitted edits", `${wt}\n${kept.join("\n")}`);
       return { removed: false, kept };
@@ -658,8 +654,43 @@ export class Engine {
     this.log(id, "status", "Worktree ready", `${path}\nbranch ${branch} from ${from} @ ${base.slice(0, 8)}${fromParent ? ` (the change it follows up on; delivering this one delivers that one too)` : ""}`);
   }
 
-  private async commit(cwd: string, message: string): Promise<string> {
+  /**
+   * Runs Specloop's own commands (setup, tests, gates) and remembers the untracked files they created. A restore or
+   * build writes lock files and outputs (`packages.lock.json` with NuGet lock files on, `.terraform.lock.hcl`…)
+   * the repository doesn't track; committed, they would make the change carry files the maintainer's checkout
+   * already has as untracked, and applying it there would fail ("untracked working tree files would be overwritten").
+   */
+  private async noteGenerated<T>(id: string, fn: () => Promise<T>): Promise<T> {
+    const cwd = this.ctx(id).change.worktreePath;
+    const before = new Set(await untracked(cwd));
+    try {
+      return await fn();
+    } finally {
+      const made = (await untracked(cwd)).filter((f) => !before.has(f));
+      if (made.length) {
+        const known = this.ctx(id).state.generated;
+        this.store.updateState(id, { generated: [...new Set([...known, ...made])] });
+      }
+    }
+  }
+
+  /**
+   * Commits everything in the worktree except the files Specloop's own commands created (see noteGenerated), unless
+   * the branch already tracks them: those stay on disk, untracked.
+   */
+  private async commit(id: string, message: string): Promise<string> {
+    const { change, state } = this.ctx(id);
+    const cwd = change.worktreePath;
     await git(cwd, ["add", "-A"]);
+    const generated = state.generated;
+    if (generated.length) {
+      const added = new Set((await git(cwd, ["diff", "--cached", "--name-only", "--diff-filter=A", "-z"])).split("\0").filter(Boolean));
+      const skip = generated.filter((f) => added.has(f));
+      if (skip.length) {
+        await git(cwd, ["reset", "-q", "--", ...skip]);
+        this.log(id, "status", "Left files made by setup and test commands out of the commit", `They stay in the worktree, untracked:\n${skip.join("\n")}`);
+      }
+    }
     await git(cwd, [...COMMIT_ID, "commit", "--no-verify", "--allow-empty", "-q", "-m", message]);
     return git(cwd, ["rev-parse", "HEAD"]);
   }
@@ -699,7 +730,7 @@ export class Engine {
         await git(cwd, [...COMMIT_ID, "merge", "--no-verify", "--no-edit", "-q", SETUP_BRANCH]);
         this.log(id, "status", `Merged ${SETUP_BRANCH} (OpenSpec setup) into this branch`, "Its PR isn't merged into the base branch yet.");
       } else if (await ensureOpenSpec(cwd)) {
-        await this.commit(cwd, `specloop(${change.slug}): openspec init`);
+        await this.commit(id, `specloop(${change.slug}): openspec init`);
         this.log(id, "status", "Initialized OpenSpec in this branch", "Run the project setup to add it to the base branch.");
       }
     }
@@ -739,7 +770,7 @@ export class Engine {
       switch (change.phase) {
         case "explore": {
           await this.agentPhase(id, "explore", pipeline.phases.explore, signal);
-          await this.commit(change.worktreePath, `specloop(${change.slug}): explore`);
+          await this.commit(id, `specloop(${change.slug}): explore`);
           const next = nextPhase(change, "explore");
           // A spike ends here: the exploration is what it delivers (nothing to archive, no branch to ship).
           if (!next) throw new Halt("done", "Spike finished: the exploration is ready. Read it, then continue it as a feature if it's worth building");
@@ -751,7 +782,7 @@ export class Engine {
           const revision = !!state.feedback;
           await this.agentPhase(id, "propose", pipeline.phases.propose, signal);
           this.store.updateState(id, { feedback: "" });
-          await this.commit(change.worktreePath, `specloop(${change.slug}): ${revision ? "revise proposal" : "propose"}`);
+          await this.commit(id, `specloop(${change.slug}): ${revision ? "revise proposal" : "propose"}`);
           this.store.updateChange(id, { phase: nextPhase(change, "propose")! });
           if (pipeline.loop.proposalGate && !state.proposalApproved)
             throw new Halt("awaiting_approval", "Proposal ready: accept it, edit it, or ask for changes", "proposal");
@@ -760,14 +791,14 @@ export class Engine {
 
         case "design":
           await this.agentPhase(id, "design", pipeline.phases.design, signal);
-          await this.commit(change.worktreePath, `specloop(${change.slug}): design`);
+          await this.commit(id, `specloop(${change.slug}): design`);
           this.store.updateChange(id, { phase: nextPhase(change, "design")! });
           break;
 
         case "tasks": {
           await this.agentPhase(id, "tasks", pipeline.phases.tasks, signal);
           await this.validateSpec(id, signal);
-          await this.commit(change.worktreePath, `specloop(${change.slug}): tasks`);
+          await this.commit(id, `specloop(${change.slug}): tasks`);
           this.store.updateChange(id, { phase: nextPhase(change, "tasks")! });
           if (pipeline.loop.approvalGate && !state.tasksApproved)
             throw new Halt("awaiting_approval", "Spec ready: waiting for approval before tests and implementation", "tasks");
@@ -777,7 +808,7 @@ export class Engine {
         case "tests": {
           if (pipeline.loop.approvalGate && !state.tasksApproved)
             throw new Halt("awaiting_approval", "Spec ready: waiting for approval before tests and implementation", "tasks");
-          await this.takeGateBaseline(id, signal);
+          await this.noteGenerated(id, () => this.takeGateBaseline(id, signal));
           // After "Rerun from", the feature code from earlier rounds is still on the branch: new tests would pass.
           const implemented = this.store.listRuns(id).some((r) => r.phase === "implement" && r.status === "succeeded");
           let out: PhaseOutput<"tests">;
@@ -796,7 +827,7 @@ export class Engine {
               this.log(id, "warning", "Red-before-green check skipped", "This change's branch already holds an implementation from an earlier run, so new tests could pass without proving anything. The tests are locked without the check.");
               break;
             }
-            const mismatches = (await this.redGreen(id, out, labels, testCommand, testFiles, signal)).filter((c) => c.result === "mismatch");
+            const mismatches = (await this.noteGenerated(id, () => this.redGreen(id, out, labels, testCommand, testFiles, signal))).filter((c) => c.result === "mismatch");
             if (!mismatches.length) break;
             if (attempt >= 2) {
               this.store.updateState(id, { feedback: "" });
@@ -814,7 +845,7 @@ export class Engine {
             const p = join(change.worktreePath, f);
             if (existsSync(p)) lockedHashes[f] = lockHash(await readFile(p));
           }
-          const lock = await this.commit(change.worktreePath, `specloop(${change.slug}): lock acceptance tests`);
+          const lock = await this.commit(id, `specloop(${change.slug}): lock acceptance tests`);
           this.store.updateState(id, { testFiles: Object.keys(lockedHashes), lockedHashes, testCommand, junitPath: out.junitPath.trim() || project.junitPath, testLabels: labels, feedback: "" });
           this.store.updateChange(id, { phase: nextPhase(change, "tests")!, iteration: 1, lockCommit: lock });
           this.log(id, "status", `Locked ${Object.keys(lockedHashes).length} test file(s)`, Object.keys(lockedHashes).join("\n"));
@@ -825,7 +856,7 @@ export class Engine {
           const cfg = state.escalated && pipeline.loop.escalation ? pipeline.loop.escalation : pipeline.phases.implement;
           const run = await this.agentPhase(id, "implement", cfg, signal, true);
           const violations = await this.enforceLock(id);
-          const commit = await this.commit(change.worktreePath, `specloop(${change.slug}): implement #${change.iteration}`);
+          const commit = await this.commit(id, `specloop(${change.slug}): implement #${change.iteration}`);
           this.store.finishRun(run.runId, { commit });
           // Only locked tests can be disputed, and not again once the maintainer kept them.
           const kept = new Set(state.keptTests);
@@ -845,7 +876,7 @@ export class Engine {
         }
 
         case "verify": {
-          const ok = await this.verify(id, signal);
+          const ok = await this.noteGenerated(id, () => this.verify(id, signal));
           const disputed = this.ctx(id).state.disputes;
           if (disputed.length) {
             if (ok) {
@@ -998,7 +1029,7 @@ export class Engine {
     }
     try {
       await archiveChange(change.worktreePath, change.slug);
-      const commit = await this.commit(change.worktreePath, `specloop(${change.slug}): openspec archive`);
+      const commit = await this.commit(id, `specloop(${change.slug}): openspec archive`);
       this.store.updateState(id, { archiveCommit: commit });
       this.store.updateChange(id, { specArchive: await archivedName(change.worktreePath, change.slug) });
       this.log(id, "status", "Archived the OpenSpec change", "Spec deltas were applied to openspec/specs.");
@@ -1251,6 +1282,12 @@ export class Engine {
       throw new Halt("needs_attention", `${PHASE_LABEL[phase]} failed: ${err instanceof Error ? err.message : String(err)}`);
     }
   }
+}
+
+/** Untracked, not ignored files in a worktree, repo-relative with forward slashes. */
+async function untracked(cwd: string): Promise<string[]> {
+  if (!cwd || !existsSync(cwd)) return [];
+  return (await git(cwd, ["ls-files", "--others", "--exclude-standard", "-z"]).catch(() => "")).split("\0").filter(Boolean);
 }
 
 const SPEC_CHAIN: AgentPhase[] = ["explore", "propose", "design", "tasks"];

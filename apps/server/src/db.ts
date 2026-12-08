@@ -104,6 +104,11 @@ export interface EngineState {
   disputes: TestDispute[];
   /** Disputed tests the maintainer kept as written (`disputeKey`): disputing them again is ignored. */
   keptTests: string[];
+  /**
+   * Files Specloop's own commands created in the worktree (setup, test and gate runs): restore lock files, build and
+   * test outputs. Left out of the change's commits unless the base branch tracks them.
+   */
+  generated: string[];
 }
 
 export const emptyState = (): EngineState => ({
@@ -130,6 +135,7 @@ export const emptyState = (): EngineState => ({
   gateBaseline: {},
   disputes: [],
   keptTests: [],
+  generated: [],
 });
 
 export const phaseRuns = sqliteTable("phase_runs", {

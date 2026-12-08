@@ -1,8 +1,11 @@
 import { existsSync } from "node:fs";
+import { rm } from "node:fs/promises";
+import { join } from "node:path";
 import { deliveryRefusal } from "@specloop/shared";
 import { PrError } from "./pr.js";
 import { git, gitRun } from "./shell.js";
 import type { Store } from "./store.js";
+import { leftovers, worktreeEdits } from "./worktree.js";
 
 const inFlight = new Set<string>();
 const gitTooOld = "git 2.38 or newer is needed (see Settings → This computer).";
@@ -16,6 +19,38 @@ async function checkoutOf(repo: string, branch: string): Promise<string | null> 
     if (path && block.split("\n").includes(`branch refs/heads/${branch}`)) return path;
   }
   return null;
+}
+
+/**
+ * Files the change adds that the checkout already has, untracked (not ignored): git refuses to merge over them
+ * ("untracked working tree files would be overwritten"). Typically a lock file a local restore wrote that the
+ * repository doesn't track. A copy identical to the change's is removed (the merge puts the same bytes back);
+ * a different one stops here, before anything changed, naming the files.
+ */
+async function clearUntrackedCopies(store: Store, id: string, checkout: string, base: string, branch: string) {
+  const added = (await git(checkout, ["diff", "--name-only", "-z", "--diff-filter=A", `${base}...${branch}`])).split("\0").filter(Boolean);
+  if (!added.length) return;
+  const present = (await git(checkout, ["ls-files", "--others", "--exclude-standard", "-z", "--", ...added.map((f) => `:(literal)${f}`)]))
+    .split("\0")
+    .filter(Boolean);
+  if (!present.length) return;
+  const same: string[] = [];
+  const differ: string[] = [];
+  for (const f of present) {
+    const [mine, theirs] = await Promise.all([
+      git(checkout, ["hash-object", "--", f]).catch(() => ""),
+      git(checkout, ["rev-parse", `${branch}:${f}`]).catch(() => "-"),
+    ]);
+    (mine === theirs ? same : differ).push(f);
+  }
+  if (differ.length)
+    throw new PrError(
+      `${checkout} has files the change adds, not tracked by git and different from the change's:\n${differ.join("\n")}\n` +
+        "Nothing was changed. Move or delete them (a lock file or build output can simply be deleted; it is made again), then apply again.",
+      409,
+    );
+  for (const f of same) await rm(join(checkout, f), { force: true });
+  store.addEvent(id, null, "status", "Replaced untracked copies identical to the change's", same.join("\n"));
 }
 
 /**
@@ -36,7 +71,9 @@ export async function applyToBase(store: Store, id: string): Promise<{ base: str
     const repo = project.repoPath;
     const base = project.baseBranch;
     if (!change.branch || !change.worktreePath || !existsSync(change.worktreePath)) throw new PrError("This change has no branch to apply");
-    if (await git(change.worktreePath, ["status", "--porcelain"])) throw new PrError(`The change's worktree has uncommitted edits. Commit or discard them first:\n${change.worktreePath}`);
+    const state = store.getChangeRow(id)?.state;
+    const edits = state ? await worktreeEdits(change.worktreePath, leftovers(state, project)) : [];
+    if (edits.length) throw new PrError(`The change's worktree has uncommitted edits. Commit or discard them first:\n${change.worktreePath}\n${edits.join("\n")}`);
 
     const checkout = await checkoutOf(repo, base);
     if (!checkout) throw new PrError(`${base} isn't checked out anywhere. Check it out in ${repo} first; the changes land there as uncommitted edits.`, 409);
@@ -50,6 +87,8 @@ export async function applyToBase(store: Store, id: string): Promise<{ base: str
       throw new PrError(`The change conflicts with ${base}; nothing was changed. Rebase the change's branch by hand, or open a PR instead.\n${files}`, 409);
     }
     if (dry.code !== 0) throw new PrError(`Could not check the change for conflicts with ${base}: ${gitTooOld}`, 500);
+
+    await clearUntrackedCopies(store, id, checkout, base, change.branch);
 
     store.addEvent(id, null, "command", `Applying ${change.branch} to ${base} (uncommitted)`, checkout);
     await git(checkout, ["merge", "--squash", "-q", change.branch]).catch((e) => {
