@@ -1,6 +1,7 @@
 import { mkdir, writeFile } from "node:fs/promises";
 import { existsSync } from "node:fs";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
 import { DEFAULT_PIPELINE, type PipelineConfig } from "@specloop/shared";
 import { git } from "./shell.js";
 import type { Store } from "./store.js";
@@ -40,7 +41,8 @@ export async function seedDemo(store: Store, dir: string) {
 }
 
 // CLI: pnpm demo
-if (import.meta.url === `file://${process.argv[1]}`) {
+// Run directly (not imported)? Compared as paths: a file URL differs from argv on Windows (drive letter, slashes).
+if (process.argv[1] && fileURLToPath(import.meta.url) === resolve(process.argv[1])) {
   const { openDb } = await import("./db.js");
   const { Store } = await import("./store.js");
   const { DATA_DIR } = await import("./paths.js");

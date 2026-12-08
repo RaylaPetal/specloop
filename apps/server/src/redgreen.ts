@@ -81,9 +81,13 @@ export function withTypeRules(type: ChangeType, labels: TestLabel[], checks: Tes
   ];
 }
 
-/** Shell-quotes repo-relative paths for `{files}`. */
-export function quoteFiles(files: string[]): string {
-  const q = (f: string) => (process.platform === "win32" ? JSON.stringify(f) : `'${f.replace(/'/g, `'\\''`)}'`);
+/**
+ * Shell-quotes repo-relative paths for `{files}`: single quotes for bash; double quotes for cmd.exe, with forward
+ * slashes (which every test runner accepts on Windows) instead of backslashes that JSON-style escaping would double.
+ */
+export function quoteFiles(files: string[], platform: NodeJS.Platform = process.platform): string {
+  const q = (f: string) =>
+    platform === "win32" ? `"${f.replace(/\\/g, "/").replace(/"/g, "")}"` : `'${f.replace(/'/g, `'\\''`)}'`;
   return files.map(q).join(" ");
 }
 

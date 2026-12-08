@@ -37,6 +37,8 @@ export async function behindBase(change: Change, project: Project): Promise<Behi
     // Exit 1 means conflicts: the tree id, then the conflicting paths, one per line.
     const r = await gitRun(repo, ["merge-tree", "--write-tree", "--name-only", "--no-messages", branchHead, baseHead]);
     if (r.code === 1) conflicts = r.stdout.split("\n").slice(1).map((l) => l.trim()).filter(Boolean);
+    // Anything else is git failing (a git older than 2.38 has no `--write-tree`): unknown, not "no conflicts".
+    else if (r.code !== 0) return null;
   }
   const out = { count, conflicts };
   if (cache.size > 500) cache.clear();

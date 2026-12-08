@@ -1,6 +1,9 @@
 import { deliveryRefusal, LOW_CONFIDENCE, type Change, type ChangeDetail, type PhaseOutput, type PhaseRun } from "@specloop/shared";
 import { commentOnIssue } from "./github.js";
 import { exec, git } from "./shell.js";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import type { Store } from "./store.js";
 
 const NET_TIMEOUT_MS = Number(process.env.SPECLOOP_GIT_NET_TIMEOUT_MS ?? 120_000);
@@ -69,9 +72,24 @@ export async function pushBranchAndOpenPr(o: { repo: string; branch: string; bas
     (await gh(o.repo, ["pr", "list", "--head", o.branch, "--state", "open", "--json", "url", "--limit", "1"])) || "[]",
   ) as { url: string }[];
   if (open[0]?.url) return { url: open[0].url, created: false };
-  const out = await gh(o.repo, ["pr", "create", "--base", o.base, "--head", o.branch, "--title", o.title, "--body", o.body()]);
+  const out = await ghWithBody(o.repo, ["pr", "create", "--base", o.base, "--head", o.branch, "--title", o.title], o.body());
   const url = out.split("\n").map((l) => l.trim()).reverse().find((l) => /^https?:\/\//.test(l)) ?? out.trim();
   return { url, created: true };
+}
+
+/**
+ * Runs `gh` with a long text passed as `--body-file`: a PR body can be longer than Windows allows a command line
+ * (32K characters), and a file keeps its newlines and quotes exactly.
+ */
+export async function ghWithBody(cwd: string, args: string[], body: string) {
+  const dir = await mkdtemp(join(tmpdir(), "specloop-gh-"));
+  try {
+    const file = join(dir, "body.md");
+    await writeFile(file, body, "utf8");
+    return await gh(cwd, [...args, "--body-file", file]);
+  } finally {
+    await rm(dir, { recursive: true, force: true }).catch(() => {});
+  }
 }
 
 /** Runs `gh`; a missing binary, a logged-out CLI and other failures become PrErrors meant for the user. */

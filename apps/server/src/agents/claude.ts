@@ -3,7 +3,7 @@ import { spawnProgram } from "../shell.js";
 import { existsSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
-import { sessionTools } from "../tools.js";
+import { gitBash, sessionTools } from "../tools.js";
 import { AgentError, clip, extractJson, type AgentAdapter, type AgentRunRequest, type AgentRunResult } from "./types.js";
 
 function summarizeToolInput(name: string, input: Record<string, unknown>): string {
@@ -33,12 +33,30 @@ function summarizeToolInput(name: string, input: Record<string, unknown>): strin
 }
 
 /**
+ * Environment for the Claude Code process:
+ * - as root (Docker, devcontainers, WSL with a root default user) Claude Code refuses to skip permission prompts
+ *   unless it is told it runs in a sandbox; the worktree is the boundary here, as for any other user;
+ * - on Windows Claude Code runs its Bash tool through Git Bash, which it looks for only in Git's default install
+ *   folders; with Scoop's, winget's portable or MinGit it would silently run without a Bash tool. Point it at the
+ *   bash that belongs to the git on PATH.
+ */
+function claudeEnv(): Record<string, string | undefined> {
+  const env: Record<string, string | undefined> = { ...process.env };
+  if (process.getuid?.() === 0 && !env.IS_SANDBOX) env.IS_SANDBOX = "1";
+  if (process.platform === "win32" && !env.CLAUDE_CODE_GIT_BASH_PATH) {
+    const bash = gitBash();
+    if (bash) env.CLAUDE_CODE_GIT_BASH_PATH = bash;
+  }
+  return env;
+}
+
+/**
  * PreToolUse hook that asks `rtk hook claude` how to rewrite a Bash command (e.g. `git status` → `rtk git status`).
  * Equivalent to rtk's own Claude Code hook, but scoped to Specloop sessions. Any failure leaves the command as is.
  */
 const rtkHook: HookCallback = (input, _id, { signal }) =>
   new Promise<HookJSONOutput>((resolve) => {
-    const child = spawnProgram("rtk", ["hook", "claude"], { stdio: ["pipe", "pipe", "ignore"], signal });
+    const child = spawnProgram("rtk", ["hook", "claude"], { stdio: ["pipe", "pipe", "ignore"], signal, windowsHide: true });
     let out = "";
     child.stdout.on("data", (d) => (out += d));
     child.on("error", () => resolve({}));
@@ -94,6 +112,7 @@ export const claudeAdapter: AgentAdapter = {
         // Every tool definition is resent on every turn. Web tools and subagents cost a lot and Context7 covers docs.
         disallowedTools: [...COSTLY_TOOLS, ...(req.readOnly ? ["Write", "Edit", "MultiEdit"] : [])],
         resume: req.resumeSessionId || undefined,
+        env: claudeEnv(),
         abortController,
       },
     });

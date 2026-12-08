@@ -3,7 +3,7 @@ import { cp, mkdir, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { dirname, join, relative, sep } from "node:path";
 import type { Change, Project } from "@specloop/shared";
 import { DOCS_DIR } from "./paths.js";
-import { exec, git, sh } from "./shell.js";
+import { exec, execCode, git, gitRun } from "./shell.js";
 
 /** Agents OpenSpec writes skills/commands for. */
 const OPENSPEC_TOOLS = "claude,codex";
@@ -78,13 +78,14 @@ export interface ValidationResult {
 }
 
 export async function validateChange(cwd: string, slug: string): Promise<ValidationResult> {
-  const r = await sh(`openspec validate ${slug} --strict --json --no-interactive`, { cwd, timeoutMs: T });
+  // argv, not a shell line: no shell to start, and the slug is never parsed by one.
+  const r = await execCode("openspec", ["validate", slug, "--strict", "--json", "--no-interactive"], { cwd, timeoutMs: T });
   try {
     const j = JSON.parse(r.stdout) as { items: { valid: boolean; issues: { level: string; path: string; message: string }[] }[] };
     const item = j.items[0];
     return { valid: !!item?.valid, issues: (item?.issues ?? []).map((i) => `${i.level} ${i.path}: ${i.message}`) };
   } catch {
-    return { valid: r.code === 0, issues: r.code === 0 ? [] : [r.output.trim().slice(-2000)] };
+    return { valid: r.code === 0, issues: r.code === 0 ? [] : [`${r.stderr}\n${r.stdout}`.trim().slice(-2000)] };
   }
 }
 
@@ -171,7 +172,7 @@ export async function readDeltas(source: DocsSource): Promise<Record<string, str
  * Then a change's worktree starts without them and its commits can't carry them, so Specloop copies them in and out.
  */
 export async function specsIgnored(repo: string): Promise<boolean> {
-  return (await sh("git check-ignore -q openspec/config.yaml", { cwd: repo })).code === 0;
+  return (await gitRun(repo, ["check-ignore", "-q", "openspec/config.yaml"])).code === 0;
 }
 
 /** Copies the checkout's OpenSpec setup and specs (not other changes or the archive) into a fresh worktree. */

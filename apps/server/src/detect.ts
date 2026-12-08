@@ -1,6 +1,7 @@
 import { existsSync } from "node:fs";
 import { readdir, readFile } from "node:fs/promises";
 import { basename, join, relative } from "node:path";
+import { toPosix } from "./fsutil.js";
 
 export interface Detected {
   /** Human-readable stack labels, e.g. ".NET (Oathbound.slnx)". */
@@ -30,12 +31,15 @@ async function list(root: string, depth = 2): Promise<string[]> {
     for (const e of entries) {
       if (e.isDirectory()) {
         if (d < depth && !SKIP.has(e.name) && !e.name.startsWith(".")) await walk(join(dir, e.name), d + 1);
-      } else out.push(relative(root, join(dir, e.name)));
+      } else out.push(toPosix(relative(root, join(dir, e.name))));
     }
   };
   await walk(root, 0);
   return out;
 }
+
+/** A repo-relative path for a command line: forward slashes, double quotes only when needed (bash and cmd.exe both accept that). */
+const arg = (p: string) => (/[\s&()^%!'"]/.test(p) ? `"${p.replace(/"/g, "")}"` : p);
 
 const read = (p: string) => readFile(p, "utf8").catch(() => "");
 
@@ -57,15 +61,15 @@ export async function detectProject(root: string): Promise<Detected> {
     const entry = solutions[0] ?? projects.sort((a, b) => a.split("/").length - b.split("/").length)[0];
     const sdks = (await Promise.all(projects.map((p) => read(join(root, p))))).join("\n");
     stack.push(`.NET (${basename(entry)})${/Dalamud\.NET\.Sdk|DalamudPackager/.test(sdks) ? ", Dalamud plugin" : ""}`);
-    setup.push(`dotnet restore ${JSON.stringify(entry)}`);
+    setup.push(`dotnet restore ${arg(entry)}`);
     if (/Microsoft\.NET\.Test\.Sdk|xunit|NUnit|MSTest/i.test(sdks)) {
       // TRX ships with the SDK: no logger package needed in the repo.
       // One .trx per test project lands in the folder; the engine reads them all.
-      testCommand = `dotnet test ${JSON.stringify(entry)} --logger trx --results-directory .specloop-results`;
+      testCommand = `dotnet test ${arg(entry)} --logger trx --results-directory .specloop-results`;
       junitPath = ".specloop-results/";
     }
-    lintCommand = `dotnet format ${JSON.stringify(entry)} --verify-no-changes`;
-    typecheckCommand = `dotnet build ${JSON.stringify(entry)} --no-restore`;
+    lintCommand = `dotnet format ${arg(entry)} --verify-no-changes`;
+    typecheckCommand = `dotnet build ${arg(entry)} --no-restore`;
   }
 
   // ---- Node

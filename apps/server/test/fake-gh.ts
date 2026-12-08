@@ -19,6 +19,9 @@ export function installFakeGh(dir: string) {
 const fs = require("node:fs");
 const path = require("node:path");
 const args = process.argv.slice(2);
+// Logged as --body <text>: what the user would see, however it was passed.
+const bf = args.indexOf("--body-file");
+if (bf >= 0) args.splice(bf, 2, "--body", fs.readFileSync(args[bf + 1], "utf8"));
 fs.appendFileSync(${JSON.stringify(log)}, JSON.stringify(args) + "\\n");
 const dir = ${JSON.stringify(answers)};
 const key =

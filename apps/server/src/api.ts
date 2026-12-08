@@ -2,8 +2,9 @@ import { Hono } from "hono";
 import { streamSSE } from "hono/streaming";
 import { z } from "zod";
 import { existsSync } from "node:fs";
-import { lstat, readdir, readFile, rm } from "node:fs/promises";
-import { basename, isAbsolute, join, normalize, resolve } from "node:path";
+import { lstat, readdir, readFile } from "node:fs/promises";
+import { basename, isAbsolute, join, resolve } from "node:path";
+import { isInside, isUncPath, removeDir, samePath, splitCommand, toPosix, userPath } from "./fsutil.js";
 import {
   AGENT_KINDS,
   CHANGE_TYPE_PRESETS,
@@ -53,7 +54,8 @@ const ProjectInput = z.object({
   lintCommand: z.string().default(""),
   typecheckCommand: z.string().default(""),
   gateModes: z.object({ lint: z.enum(["blocking", "advisory"]), typecheck: z.enum(["blocking", "advisory"]) }).partial().optional(),
-  extraRepos: z.array(z.string()).default([]),
+  // Typed by hand: "~/other-repo", quoted paths and relative paths all become absolute.
+  extraRepos: z.array(z.string()).default([]).transform((a) => a.map((r) => r.trim()).filter(Boolean).map(userPath)),
   notes: z.string().default(""),
   pipeline: PipelineConfigSchema.nullable().default(null),
   /** Optional with no default, so a PATCH that leaves it out keeps the saved value. */
@@ -121,11 +123,23 @@ export function api(store: Store, engine: Engine, delivery?: DeliveryWatcher) {
   app.get("/projects", (c) => c.json(store.listProjects()));
   app.post("/projects", async (c) => {
     const body = ProjectInput.parse(await c.req.json());
-    const repoPath = resolve(body.repoPath.replace(/^~(?=\/|$)/, process.env.HOME ?? "~"));
+    const repoPath = userPath(body.repoPath);
+    if (process.platform === "win32" && isUncPath(repoPath))
+      return c.json({ error: `${repoPath} is a network or WSL folder, which Windows can't run commands in. Map it to a drive letter, or clone the repository to a local folder (for a WSL repository, run Specloop inside WSL).` }, 400);
     if (!existsSync(repoPath)) return c.json({ error: `Path does not exist: ${repoPath}` }, 400);
-    const top = await git(repoPath, ["rev-parse", "--show-toplevel"]).catch(() => "");
-    if (!top) return c.json({ error: `Not a git repository: ${repoPath}` }, 400);
-    if (store.listProjects().some((p) => p.repoPath === top)) return c.json({ error: `Already added: ${top}` }, 409);
+    let gitError = "";
+    // On Windows git prints C:/… paths: make them native so they compare and join like the rest.
+    const top = await git(repoPath, ["rev-parse", "--show-toplevel"]).then(
+      (t) => resolve(t),
+      (e: Error) => ((gitError = e.message), ""),
+    );
+    if (!top) {
+      const hint = /dubious ownership|safe\.directory/i.test(gitError)
+        ? ` Git doesn't trust this folder (it's owned by another user, or on a network or WSL drive). To allow it, run: git config --global --add safe.directory "${toPosix(repoPath)}"`
+        : "";
+      return c.json({ error: `Not a git repository: ${repoPath}.${hint}` }, 400);
+    }
+    if (store.listProjects().some((p) => samePath(p.repoPath, top))) return c.json({ error: `Already added: ${top}` }, 409);
     const baseBranch = body.baseBranch || (await defaultBranch(top));
     const project = store.createProject({ ...body, gateModes: { lint: body.gateModes?.lint ?? "blocking", typecheck: body.gateModes?.typecheck ?? "blocking" }, name: body.name.trim() || basename(top), repoPath: top, baseBranch });
     startSetup(store, project.id);
@@ -138,7 +152,7 @@ export function api(store: Store, engine: Engine, delivery?: DeliveryWatcher) {
   });
 
   // ---- AI tools
-  app.get("/system", (c) => c.json(machineStatus()));
+  app.get("/system", async (c) => c.json(await machineStatus()));
   app.get("/tools", async (c) => c.json(await toolStatus(c.req.query("fresh") === "1")));
   app.post("/tools/:id/install", async (c) => {
     const id = z.enum(TOOL_IDS).parse(c.req.param("id"));
@@ -178,7 +192,7 @@ export function api(store: Store, engine: Engine, delivery?: DeliveryWatcher) {
     for (const change of store.listChanges(id)) await removeChange(store, engine, change, false);
     const project = store.getProject(id);
     const setupWt = join(WORKTREES_DIR, `setup-${id}`);
-    if (project && existsSync(setupWt)) await git(project.repoPath, ["worktree", "remove", "--force", setupWt]).catch(() => rm(setupWt, { recursive: true, force: true }));
+    if (project && existsSync(setupWt)) await git(project.repoPath, ["worktree", "remove", "--force", setupWt]).catch(() => removeDir(setupWt));
     store.deleteProject(id);
     return c.json({ ok: true });
   });
@@ -264,7 +278,8 @@ export function api(store: Store, engine: Engine, delivery?: DeliveryWatcher) {
     if (dir) {
       // exploration → proposal → specs → design → tasks, the order they are written in.
       const rank = (f: string) => ["exploration.md", "proposal.md", "specs/", "design.md", "tasks.md"].findIndex((p) => f.startsWith(p));
-      const files = (await readdir(dir, { recursive: true })).filter((f) => f.endsWith(".md"));
+      // Keys with forward slashes on every OS (readdir gives backslashes on Windows).
+      const files = (await readdir(dir, { recursive: true })).filter((f) => f.endsWith(".md")).map(toPosix);
       files.sort((a, b) => (rank(a) === -1 ? 9 : rank(a)) - (rank(b) === -1 ? 9 : rank(b)) || a.localeCompare(b));
       for (const f of files) docs[f] = await readFile(join(dir, f), "utf8");
     }
@@ -291,7 +306,7 @@ export function api(store: Store, engine: Engine, delivery?: DeliveryWatcher) {
     const where = change && codeRef(change);
     if (!change || !where) return c.json([]);
     const out = await git(where.cwd, ["diff", "--numstat", diffFrom(change), where.ref, "--", ".", ...SPEC_DIFF_EXCLUDES]).catch(() => "");
-    const lockedSet = new Set(store.getChangeRow(change.id)?.state.testFiles ?? []);
+    const lockedSet = new Set((store.getChangeRow(change.id)?.state.testFiles ?? []).map(toPosix));
     return c.json(
       out.split("\n").filter(Boolean).map((l) => {
         const [a, r, ...f] = l.split("\t");
@@ -598,11 +613,13 @@ export function api(store: Store, engine: Engine, delivery?: DeliveryWatcher) {
     if (!root) return c.json({ error: "nothing to open" }, 404);
     let target = root;
     if (body.file) {
-      if (isAbsolute(body.file) || normalize(body.file).startsWith("..")) return c.json({ error: "bad path" }, 400);
       target = join(root, body.file);
+      if (isAbsolute(body.file) || !isInside(root, target)) return c.json({ error: "bad path" }, 400);
     }
     if (!existsSync(target)) return c.json({ error: `Not found on disk: ${target}` }, 404);
-    const editor = store.getSetting("editor", "code").trim().split(/\s+/);
+    // Quotes are honoured, so a path with spaces works: "C:\Program Files\…\code.cmd" --wait
+    const editor = splitCommand(store.getSetting("editor", "code"));
+    if (!editor.length) return c.json({ error: "Set the editor command in Settings" }, 400);
     // Open the folder too so the editor gets the workspace context, then the file.
     const args = [...editor.slice(1), ...(body.file ? [root, target] : [root])];
     const result = await launchEditor(editor[0], args);
@@ -650,7 +667,7 @@ export function api(store: Store, engine: Engine, delivery?: DeliveryWatcher) {
  */
 function launchEditor(cmd: string, args: string[], graceMs = 5000): Promise<{ ok: true } | { ok: false; error: string }> {
   return new Promise((resolveLaunch) => {
-    const child = spawnProgram(cmd, args, { detached: true, stdio: ["ignore", "ignore", "pipe"] });
+    const child = spawnProgram(cmd, args, { detached: true, windowsHide: true, stdio: ["ignore", "ignore", "pipe"] });
     let stderr = "";
     let settled = false;
     const done = (r: { ok: true } | { ok: false; error: string }) => {
@@ -710,7 +727,10 @@ export async function removeChange(store: Store, engine: Engine, change: Change,
       : "");
   if (change.worktreePath) {
     const removed = repo ? await git(repo, ["worktree", "remove", "--force", change.worktreePath]).then(() => true, () => false) : false;
-    if (!removed) await rm(change.worktreePath, { recursive: true, force: true });
+    // A file still open (a dev server, a test, the antivirus) makes this fail on Windows: carry on and say so, so the
+    // change is still removed and the folder can be deleted by hand.
+    const left = removed ? null : await removeDir(change.worktreePath);
+    if (left) console.warn(`Could not delete ${change.worktreePath}: ${left}`);
     if (repo) await git(repo, ["worktree", "prune"]).catch(() => {});
   }
   if (deleteBranch && repo && change.branch) await git(repo, ["branch", "-D", change.branch]).catch(() => {});
@@ -721,6 +741,8 @@ export async function removeChange(store: Store, engine: Engine, change: Change,
 export async function removeOrphanChanges(store: Store, engine: Engine) {
   const projects = new Set(store.listProjects().map((p) => p.id));
   const orphans = store.listChanges().filter((c) => !projects.has(c.projectId));
-  for (const c of orphans) await removeChange(store, engine, c, false);
+  for (const c of orphans) {
+    await removeChange(store, engine, c, false).catch((e: Error) => console.warn(`Could not remove orphan change ${c.id}: ${e.message}`));
+  }
   return orphans.length;
 }

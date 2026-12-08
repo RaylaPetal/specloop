@@ -33,6 +33,7 @@ import {
   type TestLabel,
 } from "@specloop/shared";
 import { adapters, AgentError, tail } from "./agents/index.js";
+import { isInside, removeDir, toPosix } from "./fsutil.js";
 import { emptyState, type EngineState } from "./db.js";
 import { failureSignature, readReports } from "./junit.js";
 import { GATE_LABEL, gateCommand, gateMode, runGate } from "./gates.js";
@@ -61,11 +62,10 @@ import { relatedCapabilities } from "./specs.js";
 import { readLimits } from "./limits.js";
 import { buildPrompt, changeDir, reviewFeedback, SYSTEM_PROMPT, type ParentContext } from "./prompts.js";
 import { outputJsonSchema, parseOutput } from "./schema.js";
-import { exec, git, gitRun, sh, TEST_TIMEOUT_MS } from "./shell.js";
+import { COMMIT_ID, exec, git, gitRun, sh, TEST_TIMEOUT_MS } from "./shell.js";
 import { toolStatus, wantsDocs } from "./tools.js";
 import type { Store } from "./store.js";
 
-const COMMIT_ID = ["-c", "user.name=Specloop", "-c", "user.email=specloop@localhost"];
 
 class Interrupted extends Error {
   constructor(readonly reason: "pause" | "cancel") {
@@ -91,6 +91,11 @@ class Halt extends Error {
 export const ESCALATION_TITLE = "Stalled: same failure twice. Escalating";
 
 const sha = (s: string | Buffer) => createHash("sha256").update(s).digest("hex");
+/**
+ * Hash of a locked test file that ignores line endings: an agent or editor on Windows rewriting LF as CRLF
+ * (or git's autocrlf doing so on checkout) has not changed the test.
+ */
+export const lockHash = (b: Buffer) => sha(b.toString("latin1").replace(/\r\n/g, "\n"));
 
 export function slugify(s: string) {
   return (
@@ -140,8 +145,26 @@ export class Engine {
     }
   }
 
+  private stopping = false;
+
+  /**
+   * Specloop is quitting: stop every agent and command now (an agent left running would keep working in the
+   * worktree, and a second one would start there on the next launch) and leave the changes queued, so the next
+   * start resumes them. Waits up to `timeoutMs` for the runs to wind down.
+   */
+  async shutdown(timeoutMs = 5000) {
+    this.stopping = true;
+    this.changeQueue.clear();
+    for (const a of this.active.values()) {
+      a.reason = "pause";
+      a.abort.abort();
+    }
+    const until = Date.now() + timeoutMs;
+    while (this.active.size && Date.now() < until) await new Promise((r) => setTimeout(r, 50));
+  }
+
   enqueue(id: string) {
-    if (this.queued.has(id) || this.active.has(id)) return;
+    if (this.stopping || this.queued.has(id) || this.active.has(id)) return;
     this.queued.add(id);
     void this.changeQueue.add(async () => {
       this.queued.delete(id);
@@ -248,7 +271,7 @@ export class Engine {
     if (this.active.has(id) || change.status === "running" || change.status === "queued") throw new Error("Pause the change before editing its documents");
     const dir = join(change.worktreePath, changeDir(change));
     const path = resolve(dir, file);
-    if (!file.endsWith(".md") || !path.startsWith(dir + "/") || !existsSync(path)) throw new Error(`Not a document of this change: ${file}`);
+    if (!file.endsWith(".md") || !isInside(dir, path) || !existsSync(path)) throw new Error(`Not a document of this change: ${file}`);
     await writeFile(path, content.endsWith("\n") ? content : content + "\n");
     if (!(await git(change.worktreePath, ["status", "--porcelain", "--", path]))) return;
     await this.commit(change.worktreePath, `specloop(${change.slug}): ${file} edited by the maintainer`);
@@ -325,6 +348,11 @@ export class Engine {
       if (err instanceof Interrupted || slot.reason) {
         const reason = err instanceof Interrupted ? err.reason : slot.reason!;
         finish = () => {
+          if (this.stopping && reason === "pause") {
+            this.store.updateChange(id, { status: "queued" });
+            this.log(id, "status", "Stopped because Specloop quit", "It resumes from this step the next time Specloop starts.");
+            return;
+          }
           this.store.updateChange(id, { status: reason === "pause" ? "paused" : "cancelled" });
           this.log(id, "status", reason === "pause" ? "Paused" : "Cancelled");
         };
@@ -403,7 +431,7 @@ export class Engine {
       await cp(docs, keep, { recursive: true });
     }
     // Specloop's own leftovers (test reports, the CodeGraph index) don't count as the maintainer's edits.
-    const ours = [state.junitPath || project.junitPath, ".codegraph/", ".specloop-results/"].filter(Boolean).map((p) => p.replace(/^\.\//, ""));
+    const ours = [state.junitPath || project.junitPath, ".codegraph/", ".specloop-results/"].filter(Boolean).map((p) => toPosix(p).replace(/^\.\//, ""));
     const kept = (await git(wt, ["status", "--porcelain"]))
       .split("\n")
       .filter(Boolean)
@@ -413,7 +441,11 @@ export class Engine {
       this.log(id, "warning", "Kept the worktree: it has uncommitted edits", `${wt}\n${kept.join("\n")}`);
       return { removed: false, kept };
     }
-    await git(project.repoPath, ["worktree", "remove", "--force", wt]).catch(() => rm(wt, { recursive: true, force: true }));
+    await git(project.repoPath, ["worktree", "remove", "--force", wt]).catch(async (e: Error) => {
+      // A file held open on Windows (an editor, an indexer, a test process) stops git; retry the delete, then say so.
+      const left = await removeDir(wt);
+      if (left) this.log(id, "warning", "Could not delete the whole worktree folder", `${left}\n${e.message}`);
+    });
     await git(project.repoPath, ["worktree", "prune"]).catch(() => {});
     this.log(id, "status", "Removed the worktree", `${wt}\nThe branch ${change.branch} is kept; documents, diff and activity stay readable here.`);
     return { removed: true, kept: [] };
@@ -441,7 +473,7 @@ export class Engine {
     // Syncing answers whatever checkpoint the change waited at; a manual merge opens a sync checkpoint below.
     if (!behind.conflicts.length) {
       this.store.closeCheckpoint(id, "synced");
-      await git(cwd, [...COMMIT_ID, "merge", "--no-edit", "-m", `specloop(${change.slug}): sync with ${base}`, baseHead]);
+      await git(cwd, [...COMMIT_ID, "merge", "--no-verify", "--no-edit", "-m", `specloop(${change.slug}): sync with ${base}`, baseHead]);
       this.store.updateState(id, { syncBase: baseHead });
       this.log(id, "status", `Merged ${n} from ${base}`, "Verifying the acceptance tests again.");
       return this.verifyAfterSync(id);
@@ -452,7 +484,7 @@ export class Engine {
     this.store.closeCheckpoint(id, "synced");
 
     // Leaves conflict markers in the worktree; exit 1 is the expected "conflicts" answer.
-    await gitRun(cwd, [...COMMIT_ID, "merge", "--no-commit", "--no-ff", baseHead]);
+    await gitRun(cwd, [...COMMIT_ID, "merge", "--no-verify", "--no-commit", "--no-ff", baseHead]);
     this.store.updateState(id, { syncBase: baseHead });
     if (mode === "manual") {
       this.store.openCheckpoint(id, "sync");
@@ -602,7 +634,9 @@ export class Engine {
 
   private async ensureWorktree(id: string) {
     const { change, project } = this.ctx(id);
-    if (change.worktreePath && existsSync(change.worktreePath)) return;
+    // A worktree folder without its `.git` file (half deleted, or emptied by a cleanup) is not a worktree: git run there
+    // would fail, so build it again.
+    if (change.worktreePath && existsSync(join(change.worktreePath, ".git"))) return;
     if (!existsSync(project.repoPath)) throw new Halt("failed", `Repository not found: ${project.repoPath}`);
     await mkdir(WORKTREES_DIR, { recursive: true });
     const path = join(WORKTREES_DIR, change.id);
@@ -614,6 +648,11 @@ export class Engine {
     const base = await git(project.repoPath, ["rev-parse", from]);
     const branchExists = await git(project.repoPath, ["rev-parse", "--verify", "--quiet", `refs/heads/${branch}`]).then(() => true, () => false);
     await git(project.repoPath, ["worktree", "prune"]);
+    if (existsSync(path)) {
+      const left = await removeDir(path);
+      if (left) throw new Halt("needs_attention", `The old worktree folder is in use and can't be replaced: ${left}`);
+      await git(project.repoPath, ["worktree", "prune"]);
+    }
     await git(project.repoPath, branchExists ? ["worktree", "add", path, branch] : ["worktree", "add", "-b", branch, path, base]);
     this.store.updateChange(id, { worktreePath: path, branch, baseCommit: change.baseCommit || base });
     this.log(id, "status", "Worktree ready", `${path}\nbranch ${branch} from ${from} @ ${base.slice(0, 8)}${fromParent ? ` (the change it follows up on; delivering this one delivers that one too)` : ""}`);
@@ -621,7 +660,7 @@ export class Engine {
 
   private async commit(cwd: string, message: string): Promise<string> {
     await git(cwd, ["add", "-A"]);
-    await git(cwd, [...COMMIT_ID, "commit", "--allow-empty", "-q", "-m", message]);
+    await git(cwd, [...COMMIT_ID, "commit", "--no-verify", "--allow-empty", "-q", "-m", message]);
     return git(cwd, ["rev-parse", "HEAD"]);
   }
 
@@ -657,7 +696,7 @@ export class Engine {
       // setup PR carry the same commit instead of conflicting copies of openspec/.
       const setupBranch = await git(cwd, ["rev-parse", "--verify", "--quiet", `refs/heads/${SETUP_BRANCH}`]).catch(() => "");
       if (setupBranch) {
-        await git(cwd, [...COMMIT_ID, "merge", "--no-edit", "-q", SETUP_BRANCH]);
+        await git(cwd, [...COMMIT_ID, "merge", "--no-verify", "--no-edit", "-q", SETUP_BRANCH]);
         this.log(id, "status", `Merged ${SETUP_BRANCH} (OpenSpec setup) into this branch`, "Its PR isn't merged into the base branch yet.");
       } else if (await ensureOpenSpec(cwd)) {
         await this.commit(cwd, `specloop(${change.slug}): openspec init`);
@@ -749,8 +788,10 @@ export class Engine {
             out = await this.agentPhase(id, "tests", pipeline.phases.tests, signal);
             testCommand = out.testCommand.trim() || project.testCommand;
             if (!testCommand) throw new Halt("needs_attention", "No test command: set one on the project or let the tests agent provide it");
-            labels = out.tests.map((l) => ({ ...l, file: l.file.replace(/^\.\//, "") }));
-            testFiles = [...new Set([...out.testFiles.map((f) => f.replace(/^\.\//, "")), ...labels.map((l) => l.file)])];
+            // Repo-relative with forward slashes, as git reports them (an agent on Windows may use backslashes).
+            const rel = (f: string) => toPosix(f).replace(/^\.\//, "");
+            labels = out.tests.map((l) => ({ ...l, file: rel(l.file) }));
+            testFiles = [...new Set([...out.testFiles.map(rel), ...labels.map((l) => l.file)])];
             if (implemented) {
               this.log(id, "warning", "Red-before-green check skipped", "This change's branch already holds an implementation from an earlier run, so new tests could pass without proving anything. The tests are locked without the check.");
               break;
@@ -771,7 +812,7 @@ export class Engine {
           const lockedHashes: Record<string, string> = {};
           for (const f of testFiles) {
             const p = join(change.worktreePath, f);
-            if (existsSync(p)) lockedHashes[f] = sha(await readFile(p));
+            if (existsSync(p)) lockedHashes[f] = lockHash(await readFile(p));
           }
           const lock = await this.commit(change.worktreePath, `specloop(${change.slug}): lock acceptance tests`);
           this.store.updateState(id, { testFiles: Object.keys(lockedHashes), lockedHashes, testCommand, junitPath: out.junitPath.trim() || project.junitPath, testLabels: labels, feedback: "" });
@@ -980,8 +1021,9 @@ export class Engine {
     const touched: string[] = [];
     for (const [f, h] of Object.entries(state.lockedHashes)) {
       const p = join(change.worktreePath, f);
-      const cur = existsSync(p) ? sha(await readFile(p)) : "";
-      if (cur !== h) touched.push(f);
+      const bytes = existsSync(p) ? await readFile(p) : null;
+      // Changes locked before line endings were ignored stored the plain hash: accept it too.
+      if (!bytes || (lockHash(bytes) !== h && sha(bytes) !== h)) touched.push(f);
     }
     if (touched.length) {
       await git(change.worktreePath, ["checkout", change.lockCommit, "--", ...touched]);

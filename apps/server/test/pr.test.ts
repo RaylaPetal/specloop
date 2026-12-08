@@ -28,6 +28,9 @@ function installFakeGh() {
     `#!/usr/bin/env node
 const fs = require("node:fs");
 const args = process.argv.slice(2);
+// A body passed as a file is logged as --body <text>.
+const bf = args.indexOf("--body-file");
+if (bf >= 0) args.splice(bf, 2, "--body", fs.readFileSync(args[bf + 1], "utf8"));
 fs.appendFileSync(${JSON.stringify(log)}, JSON.stringify(args) + "\\n");
 if (args[0] === "--version") { console.log("gh version 0.0.0-fake"); process.exit(0); }
 if (args[0] === "pr" && args[1] === "list") {

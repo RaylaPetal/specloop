@@ -2,7 +2,7 @@
 // comments on a change's issue, and the review comments of its pull request. All go through `gh` (pr.ts), so a
 // missing or logged-out CLI reads the same everywhere.
 import type { IssueSummary } from "@specloop/shared";
-import { gh, PrError } from "./pr.js";
+import { gh, ghWithBody, PrError } from "./pr.js";
 
 /** The project's open issues, newest activity first as gh lists them; `search` filters with GitHub's search. */
 export async function listIssues(repo: string, search = ""): Promise<IssueSummary[]> {
@@ -30,7 +30,7 @@ export async function getIssue(repo: string, n: number): Promise<{ number: numbe
 }
 
 export async function commentOnIssue(repo: string, n: number, body: string): Promise<void> {
-  await gh(repo, ["issue", "comment", String(n), "--body", body]);
+  await ghWithBody(repo, ["issue", "comment", String(n)], body);
 }
 
 /** A review comment or review summary read from a pull request. */

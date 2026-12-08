@@ -79,16 +79,16 @@ describe.skipIf(process.platform === "win32")("tools", () => {
     expect(c7.installed).toBe(true);
   });
 
-  it("reports what this computer has, and the bundled npm as such", () => {
+  it("reports what this computer has, and the bundled npm as such", async () => {
     rmSync(join(fakes, "npm"), { force: true });
-    const missing = machineStatus().find((m) => m.id === "npm")!;
+    const missing = (await machineStatus()).find((m) => m.id === "npm")!;
     expect(missing).toMatchObject({ found: false, required: true });
     expect(missing.fix).toContain("https://nodejs.org");
 
     fake("npm", "exit 0");
     fake("gh", "exit 0");
     process.env.SPECLOOP_BUNDLED_NPM = "1";
-    const list = machineStatus();
+    const list = await machineStatus();
     expect(list.find((m) => m.id === "npm")).toMatchObject({ found: true, detail: "bundled with Specloop" });
     expect(list.find((m) => m.id === "gh")).toMatchObject({ found: true, required: false, detail: join(fakes, "gh") });
     delete process.env.SPECLOOP_BUNDLED_NPM;

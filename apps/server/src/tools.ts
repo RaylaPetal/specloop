@@ -1,7 +1,7 @@
 import { presetOf, TOOL_IDS, type AgentPhase, type ChangeType, type MachineCheck, type ToolId, type ToolStatus } from "@specloop/shared";
 import { existsSync, mkdirSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
-import { delimiter, join } from "node:path";
+import { delimiter, dirname, join } from "node:path";
 import { TOOLS_BIN, TOOLS_DIR } from "./paths.js";
 import { exec } from "./shell.js";
 
@@ -125,14 +125,54 @@ function packageVersion(pkg: string): string {
 }
 
 /** The programs Specloop needs from this computer. Looks at PATH only, so it is instant and starts nothing. */
-export function machineStatus(): MachineCheck[] {
+/**
+ * Windows: the Git Bash that belongs to the git on PATH (`<git root>\bin\bash.exe`), wherever Git was installed
+ * (Program Files, Scoop, winget, a portable copy). Not just any bash.exe: System32's is WSL's.
+ */
+export function gitBash(): string | null {
+  const roots: string[] = [];
+  const g = findOnPath("git");
+  if (g) for (let d = dirname(g), i = 0; i < 3; i++, d = dirname(d)) roots.push(d);
+  roots.push(join(homedir(), "scoop", "apps", "git", "current"));
+  for (const env of ["ProgramFiles", "ProgramW6432", "ProgramFiles(x86)", "LOCALAPPDATA"]) {
+    const base = process.env[env];
+    if (base) roots.push(join(base, "Git"), join(base, "Programs", "Git"));
+  }
+  for (const r of roots) for (const b of [join(r, "bin", "bash.exe"), join(r, "usr", "bin", "bash.exe")]) if (existsSync(b)) return b;
+  return null;
+}
+
+/** Oldest git Specloop works with: conflict checks use `git merge-tree --write-tree` (git 2.38). */
+export const MIN_GIT: [number, number] = [2, 38];
+
+/** "git version 2.43.0.windows.1" → [2, 43]. */
+export function parseGitVersion(out: string): [number, number] | null {
+  const m = out.match(/(\d+)\.(\d+)/);
+  return m ? [Number(m[1]), Number(m[2])] : null;
+}
+
+export async function machineStatus(): Promise<MachineCheck[]> {
   const check = (id: MachineCheck["id"], label: string, purpose: string, required: boolean, fix: string): MachineCheck => {
     const path = findOnPath(id);
     const bundled = id === "npm" && !!path && process.env.SPECLOOP_BUNDLED_NPM === "1";
     return { id, label, purpose, required, found: !!path, detail: bundled ? "bundled with Specloop" : (path ?? ""), fix };
   };
+  const gitCheck = check("git", "Git", "Branches and worktrees for every change", true, "Install Git from https://git-scm.com/downloads, then restart Specloop");
+  if (gitCheck.found) {
+    const v = parseGitVersion(await exec("git", ["--version"], { cwd: homedir(), timeoutMs: 10_000 }).catch(() => ""));
+    if (v && (v[0] < MIN_GIT[0] || (v[0] === MIN_GIT[0] && v[1] < MIN_GIT[1]))) {
+      gitCheck.found = false;
+      gitCheck.detail = `git ${v.join(".")} at ${gitCheck.detail} is too old`;
+      gitCheck.fix = `Update Git to ${MIN_GIT.join(".")} or newer (https://git-scm.com/downloads), then restart Specloop`;
+    }
+    if (process.platform === "win32" && !process.env.CLAUDE_CODE_GIT_BASH_PATH && !gitBash()) {
+      gitCheck.found = false;
+      gitCheck.detail = `${gitCheck.detail}: no Git Bash next to it, which Claude needs to run commands`;
+      gitCheck.fix = "Install Git for Windows (it includes Git Bash) from https://git-scm.com/downloads, then restart Specloop";
+    }
+  }
   return [
-    check("git", "Git", "Branches and worktrees for every change", true, "Install Git from https://git-scm.com/downloads, then restart Specloop"),
+    gitCheck,
     check("npm", "npm", "Installs OpenSpec, CodeGraph and Context7 during project setup", true, "Install Node.js (it includes npm) from https://nodejs.org, then restart Specloop"),
     check("gh", "GitHub CLI", "Pull requests and GitHub issues (optional)", false, "Install it from https://cli.github.com, then run gh auth login"),
     check("cargo", "Rust (cargo)", "Installs RTK (optional)", false, "Install Rust from https://rustup.rs"),

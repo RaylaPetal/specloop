@@ -1,10 +1,11 @@
 import { existsSync } from "node:fs";
 import { deliveryRefusal } from "@specloop/shared";
 import { PrError } from "./pr.js";
-import { git } from "./shell.js";
+import { git, gitRun } from "./shell.js";
 import type { Store } from "./store.js";
 
 const inFlight = new Set<string>();
+const gitTooOld = "git 2.38 or newer is needed (see Settings → This computer).";
 const errText = (e: unknown) => (e instanceof Error ? e.message : String(e)).trim();
 
 /** Worktree that has `branch` checked out, if any (the main checkout counts). */
@@ -12,7 +13,7 @@ async function checkoutOf(repo: string, branch: string): Promise<string | null> 
   const list = await git(repo, ["worktree", "list", "--porcelain"]);
   for (const block of list.split("\n\n")) {
     const path = block.match(/^worktree (.+)$/m)?.[1];
-    if (path && block.includes(`\nbranch refs/heads/${branch}`)) return path;
+    if (path && block.split("\n").includes(`branch refs/heads/${branch}`)) return path;
   }
   return null;
 }
@@ -41,10 +42,14 @@ export async function applyToBase(store: Store, id: string): Promise<{ base: str
     if (!checkout) throw new PrError(`${base} isn't checked out anywhere. Check it out in ${repo} first; the changes land there as uncommitted edits.`, 409);
 
     // Dry run: a merge in memory that touches neither the checkout nor any branch.
-    await git(repo, ["merge-tree", "--write-tree", "--name-only", "--no-messages", base, change.branch]).catch((e) => {
-      const files = errText(e).split("\n").slice(1).filter((l) => l && !l.startsWith("git ")).join("\n");
+    // Exit 1 means conflicts (the tree id, then the conflicting paths); anything else is git failing, e.g. a git older
+    // than 2.38, which has no `merge-tree --write-tree`.
+    const dry = await gitRun(repo, ["merge-tree", "--write-tree", "--name-only", "--no-messages", base, change.branch]);
+    if (dry.code === 1) {
+      const files = dry.stdout.split("\n").slice(1).filter(Boolean).join("\n");
       throw new PrError(`The change conflicts with ${base}; nothing was changed. Rebase the change's branch by hand, or open a PR instead.\n${files}`, 409);
-    });
+    }
+    if (dry.code !== 0) throw new PrError(`Could not check the change for conflicts with ${base}: ${gitTooOld}`, 500);
 
     store.addEvent(id, null, "command", `Applying ${change.branch} to ${base} (uncommitted)`, checkout);
     await git(checkout, ["merge", "--squash", "-q", change.branch]).catch((e) => {

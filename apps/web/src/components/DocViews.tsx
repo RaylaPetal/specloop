@@ -50,18 +50,53 @@ interface FileDiff {
   removed: number;
 }
 
+/** A path from a diff header: git quotes names with special characters C-style ("a/\\303\\251.txt") and adds a tab after names with spaces. */
+function diffPath(raw: string): string {
+  const p = raw.replace(/[\t\r]+$/, "");
+  if (!p.startsWith('"')) return p;
+  const bytes: number[] = [];
+  const esc: Record<string, number> = { n: 10, t: 9, r: 13, '"': 34, "\\": 92, a: 7, b: 8, f: 12, v: 11 };
+  for (let i = 1; i < p.length - 1; i++) {
+    const c = p[i];
+    if (c !== "\\") {
+      bytes.push(...new TextEncoder().encode(c));
+      continue;
+    }
+    const n = p[++i];
+    if (/[0-7]/.test(n)) {
+      bytes.push(parseInt(p.slice(i, i + 3), 8));
+      i += 2;
+    } else bytes.push(esc[n] ?? n.charCodeAt(0));
+  }
+  return new TextDecoder().decode(new Uint8Array(bytes));
+}
+
 /** Splits a unified diff into one entry per file, with line counts. */
 function splitDiff(diff: string): FileDiff[] {
   return diff
+    .replace(/^\uFEFF/, "")
     .split(/^(?=diff --git )/m)
     .filter((t) => t.startsWith("diff --git "))
     .map((text) => {
-      const path = text.match(/^\+\+\+ b\/(.+)$/m)?.[1] ?? text.match(/^diff --git a\/(.+?) b\//)?.[1] ?? "?";
+      // The new name (+++), else the old one (a deleted file's +++ is /dev/null), else the header line.
+      const header = (re: RegExp) => {
+        const m = text.match(re)?.[1];
+        return m ? diffPath(m).replace(/^[ab]\//, "") : "";
+      };
+      const path =
+        header(/^\+\+\+ ((?:"b\/|b\/).+)$/m) ||
+        header(/^--- ((?:"a\/|a\/).+)$/m) ||
+        header(/^rename to (.+)$/m) ||
+        (text.match(/^diff --git a\/(.+?) b\//)?.[1] ?? "?");
       let added = 0;
       let removed = 0;
+      let inHunk = false;
+      // Count only inside hunks: a removed line reading "-- x" starts with "---" but is still a removed line.
       for (const l of text.split("\n")) {
-        if (l.startsWith("+") && !l.startsWith("+++")) added++;
-        else if (l.startsWith("-") && !l.startsWith("---")) removed++;
+        if (l.startsWith("@@")) inHunk = true;
+        else if (!inHunk) continue;
+        else if (l.startsWith("+")) added++;
+        else if (l.startsWith("-")) removed++;
       }
       return { path, text, added, removed };
     });

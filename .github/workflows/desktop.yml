@@ -83,7 +83,14 @@ jobs:
           WIN_CSC_LINK: ${{ secrets.WIN_CSC_LINK }}
           WIN_CSC_KEY_PASSWORD: ${{ secrets.WIN_CSC_KEY_PASSWORD }}
         run: |
-          for v in CSC_LINK CSC_KEY_PASSWORD APPLE_ID APPLE_APP_SPECIFIC_PASSWORD APPLE_TEAM_ID WIN_CSC_LINK WIN_CSC_KEY_PASSWORD; do
+          # Each runner gets only its own platform's secrets: electron-builder falls back from WIN_CSC_LINK to
+          # CSC_LINK, so the Windows build would otherwise try to sign with the Apple certificate.
+          case "$RUNNER_OS" in
+            macOS) vars="CSC_LINK CSC_KEY_PASSWORD APPLE_ID APPLE_APP_SPECIFIC_PASSWORD APPLE_TEAM_ID" ;;
+            Windows) vars="WIN_CSC_LINK WIN_CSC_KEY_PASSWORD" ;;
+            *) vars="" ;;
+          esac
+          for v in $vars; do
             if [ -n "${!v}" ]; then
               { echo "$v<<__EOF__"; echo "${!v}"; echo "__EOF__"; } >> "$GITHUB_ENV"
             fi

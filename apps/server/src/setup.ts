@@ -3,14 +3,14 @@ import { existsSync } from "node:fs";
 import { mkdir } from "node:fs/promises";
 import { join } from "node:path";
 import { detectProject } from "./detect.js";
+import { removeDir } from "./fsutil.js";
 import { ensureOpenSpec, isOpenSpecRepo, seedProjectContext } from "./openspec.js";
 import { WORKTREES_DIR } from "./paths.js";
 import { PrError, pushBranchAndOpenPr } from "./pr.js";
-import { git } from "./shell.js";
+import { COMMIT_ID, git } from "./shell.js";
 import type { Store } from "./store.js";
 import { installTool, toolStatus } from "./tools.js";
 
-const COMMIT_ID = ["-c", "user.name=Specloop", "-c", "user.email=specloop@localhost"];
 export const SETUP_BRANCH = "specloop/setup";
 
 const STEPS: Pick<SetupStep, "id" | "label">[] = [
@@ -121,7 +121,10 @@ async function runSetup(store: Store, projectId: string, setup: ProjectSetup) {
       await mkdir(WORKTREES_DIR, { recursive: true });
       const wt = join(WORKTREES_DIR, `setup-${projectId}`);
       await git(p.repoPath, ["worktree", "prune"]);
-      if (!existsSync(wt)) {
+      if (!existsSync(join(wt, ".git"))) {
+        // A folder left from an interrupted setup (its `.git` gone) would make `worktree add` fail.
+        const left = existsSync(wt) ? await removeDir(wt) : "";
+        if (left) throw new Error(`An old setup folder is in use and can't be replaced: ${left}`);
         const exists = await git(p.repoPath, ["rev-parse", "--verify", "--quiet", `refs/heads/${SETUP_BRANCH}`]).then(() => true, () => false);
         await git(p.repoPath, exists ? ["worktree", "add", wt, SETUP_BRANCH] : ["worktree", "add", "-b", SETUP_BRANCH, wt, p.baseBranch]);
       }
@@ -130,9 +133,12 @@ async function runSetup(store: Store, projectId: string, setup: ProjectSetup) {
       const seeded = await seedProjectContext(wt, contextLines(p, setup.stack));
       await git(wt, ["add", "-A"]);
       const dirty = (await git(wt, ["status", "--porcelain"])).trim() !== "";
-      if (dirty) await git(wt, [...COMMIT_ID, "commit", "-q", "-m", "Set up OpenSpec for spec-driven changes (Specloop)"]);
+      if (dirty) await git(wt, [...COMMIT_ID, "commit", "--no-verify", "-q", "-m", "Set up OpenSpec for spec-driven changes (Specloop)"]);
       committed = dirty || (await git(p.repoPath, ["rev-list", "--count", `${p.baseBranch}..${SETUP_BRANCH}`])) !== "0";
-      await git(p.repoPath, ["worktree", "remove", "--force", wt]).catch(() => {});
+      await git(p.repoPath, ["worktree", "remove", "--force", wt]).catch(async () => {
+        await removeDir(wt);
+        await git(p.repoPath, ["worktree", "prune"]).catch(() => {});
+      });
       s.detail = [
         initialized ? "openspec init --tools claude,codex" : "OpenSpec already initialized on the branch",
         seeded ? "Project context written to openspec/config.yaml" : "",

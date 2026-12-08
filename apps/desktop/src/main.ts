@@ -3,7 +3,7 @@ import { createWriteStream, existsSync, mkdirSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { format } from "node:util";
-import { hasGit, loadShellEnv, provideNodeFallback, provideNpmFallback } from "./env.js";
+import { cleanAppImageEnv, hasGit, loadShellEnv, provideNodeFallback, provideNpmFallback, setRuntimeVars } from "./env.js";
 import { checkForUpdatesNow, startUpdater } from "./updater.js";
 
 const APP_DIR = dirname(fileURLToPath(import.meta.url));
@@ -24,7 +24,9 @@ if (!app.requestSingleInstanceLock()) {
 } else {
   app.on("second-instance", () => showWindow());
   app.setAppUserModelId("dev.specloop.app");
-  void app.whenReady().then(boot);
+  // Any failure while starting shows a dialog and exits: a hidden process would hold the single-instance lock and
+  // make every later launch look dead.
+  void app.whenReady().then(boot).catch(fatal);
 }
 
 function logToFile() {
@@ -42,6 +44,8 @@ function logToFile() {
 
 async function boot() {
   logToFile();
+  cleanAppImageEnv();
+  setRuntimeVars(APP_DIR);
   loadShellEnv();
   provideNodeFallback(join(app.getPath("userData"), "bin"));
   if (provideNpmFallback(join(app.getPath("userData"), "bin"), APP_DIR)) console.log("No npm on PATH: using the npm bundled with Specloop");
@@ -64,7 +68,12 @@ async function boot() {
     return;
   }
 
-  const { startServer } = await import("../../server/src/server.js");
+  let startServer: typeof import("../../server/src/server.js").startServer;
+  try {
+    ({ startServer } = await import("../../server/src/server.js"));
+  } catch (e) {
+    return fatal(e);
+  }
   for (const port of PORTS) {
     try {
       server = await startServer({ port });
@@ -127,10 +136,13 @@ function createWindow() {
     if (quitting) return;
     if (process.platform === "darwin" || (tray && runningChanges() > 0)) {
       e.preventDefault();
-      win?.hide();
+      // Where the tray icon may not show (see trayShows), minimize instead: hidden, the window could not come back.
+      if (process.platform === "darwin" || trayShows()) win?.hide();
+      else win?.minimize();
       if (process.platform !== "darwin" && !toldAboutTray && Notification.isSupported()) {
         toldAboutTray = true;
-        new Notification({ title: "Specloop is still running", body: "Your changes keep running. Open Specloop from the tray icon.", icon: ICON }).show();
+        const body = trayShows() ? "Your changes keep running. Open Specloop from the tray icon." : "Your changes keep running. Specloop is minimized; open it again from the taskbar or your app menu.";
+        new Notification({ title: "Specloop is still running", body, icon: ICON }).show();
       }
     }
   });
@@ -146,6 +158,16 @@ function showWindow() {
     win.show();
     win.focus();
   }
+}
+
+/**
+ * Whether a tray icon actually appears. Windows always shows one. On Linux, creating a tray never fails, but plain
+ * GNOME (Fedora, Debian…) shows nothing without the AppIndicator extension; Ubuntu's GNOME ships it.
+ */
+function trayShows(): boolean {
+  if (process.platform !== "linux") return process.platform === "win32";
+  const desktop = (process.env.XDG_CURRENT_DESKTOP ?? "").toLowerCase();
+  return !desktop.includes("gnome") || desktop.includes("ubuntu") || desktop.includes("unity");
 }
 
 function createTray() {
@@ -194,8 +216,17 @@ app.on("window-all-closed", () => {
   if (process.platform !== "darwin") void quit();
 });
 
-app.on("will-quit", () => {
-  void server?.close();
+// Stop the agents and the commands they started before exiting (a run left going would keep working in its worktree
+// and, on Windows, lock files an update needs to replace). Changes still running resume on the next start.
+let closing = false;
+app.on("will-quit", (e) => {
+  if (!server || closing) return;
+  closing = true;
+  e.preventDefault();
+  // Quit again the normal way (not app.exit): the updater installs a downloaded update on the "quit" event.
+  const done = () => app.quit();
+  setTimeout(() => app.exit(0), 10_000).unref();
+  void server.close().catch((err: unknown) => console.error(err)).finally(done);
 });
 
 function buildMenu() {
