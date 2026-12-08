@@ -1,6 +1,6 @@
 {
   "name": "@specloop/server",
-  "version": "0.2.2",
+  "version": "0.2.3",
   "type": "module",
   "scripts": {
     "dev": "tsx watch src/index.ts",
