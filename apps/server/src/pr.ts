@@ -100,6 +100,7 @@ function changeDetail(store: Store, change: Change): ChangeDetail {
   return {
     change,
     project: store.getProject(change.projectId)!,
+    disputes: [],
     runs: store.listRuns(change.id),
     testRuns: store.listTestRuns(change.id),
     decisions: store.listDecisions(change.id),

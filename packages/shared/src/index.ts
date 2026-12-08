@@ -637,6 +637,8 @@ export interface ChangeDetail {
   gateBaseline: { lint?: boolean; typecheck?: boolean };
   /** The change's checkpoints, open and closed, oldest first. */
   checkpoints: Checkpoint[];
+  /** Locked tests the implement agent disputed and that still failed, waiting for the maintainer's decision. */
+  disputes: TestDispute[];
 }
 
 // ---------- Inbox ----------
@@ -894,11 +896,26 @@ export const TestsOutput = z.object({
   decisions: z.array(DecisionOut),
 });
 
+/** A locked acceptance test the implement agent says no correct implementation can pass. */
+export const TestDisputeOut = z.object({
+  /** The locked test file, as listed in the prompt. */
+  file: z.string(),
+  /** The test's name. */
+  test: z.string(),
+  /** Why it can't pass, with the evidence (the failure, the line, what the spec says). */
+  reason: z.string(),
+});
+export type TestDispute = z.infer<typeof TestDisputeOut>;
+/** One key per disputed test, to remember which ones the maintainer kept. */
+export const disputeKey = (d: Pick<TestDispute, "file" | "test">) => `${d.file}::${d.test}`;
+
 export const ImplementOutput = z.object({
   summary: z.string(),
   filesChanged: z.array(z.string()),
   tasksCompleted: z.array(z.string()),
   decisions: z.array(DecisionOut),
+  /** Locked tests that can't pass as written; empty almost always. */
+  testDisputes: z.array(TestDisputeOut),
 });
 
 export const ReviewOutput = z.object({

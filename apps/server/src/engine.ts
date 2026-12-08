@@ -13,6 +13,7 @@ import {
   nextPhase,
   PIPELINE,
   presetOf,
+  disputeKey,
   gateOf,
   PHASE_LABEL,
   type AgentConfig,
@@ -206,6 +207,38 @@ export class Engine {
     this.store.updateState(id, { exploreNotes: notes.trim() });
     this.store.updateChange(id, { type: "feature", explore: true, phase: "propose" });
     this.log(id, "status", "Continued as a feature", notes.trim());
+    this.resume(id);
+  }
+
+  /**
+   * The maintainer's answer to disputed locked tests. `rewrite` reruns from the acceptance tests, telling the tests
+   * agent to rewrite only the disputed ones (the others stay as they are); `keep` sends implementation back with the
+   * tests as written, and later disputes of those tests are ignored.
+   */
+  resolveDisputes(id: string, decision: "rewrite" | "keep", note = "") {
+    const { change, state } = this.ctx(id);
+    if (this.active.has(id) || change.status !== "needs_attention" || !state.disputes.length) throw new Error("This change has no disputed tests waiting");
+    const list = state.disputes.map((d) => `- \`${d.file}\` › ${d.test}: ${d.reason}`).join("\n");
+    const extra = note.trim() ? `\n\nThe maintainer adds: ${note.trim()}` : "";
+    if (decision === "rewrite") {
+      this.log(id, "status", "Disputed tests sent back to be rewritten", list);
+      return this.retryFrom(
+        id,
+        "tests",
+        `The implement agent reported these locked acceptance tests as impossible to pass with any correct implementation:\n${list}\n\n` +
+          `Rewrite only these tests so they check the specified behaviour correctly. Keep every other test exactly as it is.${extra}`,
+      );
+    }
+    this.store.updateState(id, {
+      disputes: [],
+      keptTests: [...new Set([...state.keptTests, ...state.disputes.map(disputeKey)])],
+      feedback: `The maintainer reviewed your dispute and KEEPS these tests as written. They are correct: make the implementation pass them, and don't dispute them again.\n${list}${extra}`,
+      stallCount: 0,
+      lastSignature: "",
+    });
+    this.store.updateChange(id, { phase: "implement", error: "" });
+    this.log(id, "status", "Disputed tests kept as written", list);
+    this.store.closeCheckpoint(id, "resolved");
     this.resume(id);
   }
 
@@ -753,11 +786,18 @@ export class Engine {
           const violations = await this.enforceLock(id);
           const commit = await this.commit(change.worktreePath, `specloop(${change.slug}): implement #${change.iteration}`);
           this.store.finishRun(run.runId, { commit });
+          // Only locked tests can be disputed, and not again once the maintainer kept them.
+          const kept = new Set(state.keptTests);
+          const disputes = (run.testDisputes ?? []).filter((d) => state.testFiles.includes(d.file) && !kept.has(disputeKey(d)));
+          if (disputes.length) {
+            this.log(id, "warning", `The agent says ${disputes.length} locked test(s) can't pass as written`, disputes.map((d) => `${d.file} › ${d.test}: ${d.reason}`).join("\n"));
+          }
           this.store.updateState(id, {
             feedback: violations.length
               ? `You modified LOCKED test files (${violations.join(", ")}). They were reverted. Fix the implementation instead.`
               : "",
             reviewRound: 0,
+            disputes,
           });
           this.store.updateChange(id, { phase: nextPhase(change, "implement")! });
           break;
@@ -765,6 +805,19 @@ export class Engine {
 
         case "verify": {
           const ok = await this.verify(id, signal);
+          const disputed = this.ctx(id).state.disputes;
+          if (disputed.length) {
+            if (ok) {
+              this.store.updateState(id, { disputes: [] });
+              this.log(id, "status", "The disputed tests pass after all");
+            } else {
+              // Another round can't fix a test that is wrong: stop for the maintainer to decide.
+              throw new Halt(
+                "needs_attention",
+                `The implement agent says ${disputed.length} locked test(s) can't pass as written: ${disputed.map((d) => d.test).join(", ")}. Rewrite the test or keep it.`,
+              );
+            }
+          }
           if (ok && state.verifyOnly) {
             // After a Sync with base: the change was already reviewed; passing again is all it needs.
             this.store.updateState(id, { verifyOnly: false });

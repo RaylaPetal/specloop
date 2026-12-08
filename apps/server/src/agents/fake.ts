@@ -284,7 +284,7 @@ export const fakeAdapter: AgentAdapter = {
           await step("file", "Edit", "src/index.js");
           await put(cwd, `${dir}/tasks.md`, TASKS.replace(/- \[ \]/g, "- [x]"));
           await step("file", "Edit", `${dir}/tasks.md`);
-          output = { summary: `Implementation attempt ${meta.iteration}`, filesChanged: ["src/index.js"], tasksCompleted: ["1.1", "1.2"], decisions: [] };
+          output = { summary: `Implementation attempt ${meta.iteration}`, filesChanged: ["src/index.js"], tasksCompleted: ["1.1", "1.2"], decisions: [], testDisputes: [] };
           break;
         }
         await step("tool", "Read", "test/slugify.test.js");
@@ -304,7 +304,7 @@ export const fakeAdapter: AgentAdapter = {
           await step("file", "Edit", `${dir}/tasks.md`);
         }
         await step("command", "$ node --test test/", "ran locally");
-        output = { summary: `Implementation attempt ${meta.iteration}`, filesChanged: ["src/slugify.js"], tasksCompleted: ["1.1", "1.2"], decisions: [] };
+        output = { summary: `Implementation attempt ${meta.iteration}`, filesChanged: ["src/slugify.js"], tasksCompleted: ["1.1", "1.2"], decisions: [], testDisputes: [] };
         break;
       }
       case "review":

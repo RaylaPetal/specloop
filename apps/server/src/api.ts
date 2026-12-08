@@ -233,6 +233,7 @@ export function api(store: Store, engine: Engine, delivery?: DeliveryWatcher) {
       decisions: store.listDecisions(change.id),
       lockedFiles: store.getChangeRow(change.id)!.state.testFiles,
       testLabels: store.getChangeRow(change.id)!.state.testLabels,
+      disputes: change.status === "needs_attention" ? store.getChangeRow(change.id)!.state.disputes : [],
       gateBaseline: store.getChangeRow(change.id)!.state.gateBaseline,
       checkpoints: store.listCheckpoints(change.id),
       behind: await behindBase(change, store.getProject(change.projectId)!).catch(() => null),
@@ -442,6 +443,11 @@ export function api(store: Store, engine: Engine, delivery?: DeliveryWatcher) {
     const id = c.req.param("id");
     if (!store.getChange(id)) return c.json({ error: "not found" }, 404);
     return c.json(delivery?.commentsStatus(id) ?? { checkedAt: null, problem: "" });
+  });
+  action("disputes", (id, body) => {
+    const decision = body.decision === "rewrite" || body.decision === "keep" ? body.decision : null;
+    if (!decision) throw new Error('decision must be "rewrite" or "keep"');
+    return engine.resolveDisputes(id, decision, typeof body.note === "string" ? body.note : "");
   });
   action("review", (id, body) => engine.sendReview(id, typeof body.note === "string" ? body.note : ""));
 

@@ -126,6 +126,7 @@ export const api = {
   dismissComment: (id: string, cid: string) => req<ReviewComment>("PATCH", `/changes/${id}/comments/${cid}`, { dismissed: true }),
   githubStatus: (id: string) => req<GithubStatus>("GET", `/changes/${id}/comments/github-status`),
   refreshGithubComments: (id: string) => req<GithubStatus & { comments: ReviewComment[] }>("POST", `/changes/${id}/github-comments/refresh`),
+  resolveDisputes: (id: string, decision: "rewrite" | "keep", note: string) => req<Change>("POST", `/changes/${id}/disputes`, { decision, note }),
   sendReview: (id: string, note: string) => req<Change>("POST", `/changes/${id}/review`, { note }),
   openPr: (id: string) => req<{ url: string; created: boolean; change: Change }>("POST", `/changes/${id}/pr`),
   deleteChange: (id: string, deleteBranch: boolean) => req("DELETE", `/changes/${id}?deleteBranch=${deleteBranch ? 1 : 0}`),

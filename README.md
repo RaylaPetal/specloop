@@ -124,6 +124,19 @@ flaky tests, failing blocking gates and the reviewer's blocking issues. If the s
 to the configured escalation agent (default Codex at xhigh effort). A repeat after that, or running out of
 rounds, hands the change to you as *Needs you*.
 
+Sometimes a locked test is itself wrong: it contradicts the spec, or relies on something the platform doesn't allow
+(on Windows, reading a file the test still holds locked). The implement agent can't edit it, so instead of burning
+rounds it **disputes** it, with its reason and evidence. If the disputed test still fails in Verify, the change stops
+right away with a **Disputed tests** card:
+
+- **Rewrite the test** reruns from Acceptance tests, telling the tests agent to rewrite only the disputed tests and
+  keep the others as they are; they are locked again.
+- **Keep it, fix the code** sends implementation back with the test as written; disputes of that test are ignored
+  from then on.
+
+Both take an optional note for the agent. The tests and implement prompts also say which OS the tests run on, with
+Windows' rules for open files, so tests that only pass on Linux or macOS are less likely in the first place.
+
 All steps run unattended. Whenever an agent hits an ambiguity or a conflict, it is told to investigate the
 codebase and decide, recording each call with evidence and a confidence score. Low-confidence calls are
 highlighted in the Decisions tab, where you can override them. Overrides are fed into every later prompt.

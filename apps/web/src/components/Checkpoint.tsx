@@ -2,7 +2,7 @@ import { useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "reac
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { marked } from "marked";
 import { CHANGE_TYPE_PRESETS, gateOf, needsReview, type ChangeDetail, type PhaseOutput } from "@specloop/shared";
-import { ArrowRight, Check, Compass, FileText, Loader2, MessageSquareText, Pencil } from "lucide-react";
+import { ArrowRight, Check, Compass, FileText, Loader2, MessageSquareText, Pencil, Scale } from "lucide-react";
 import { api } from "../api";
 import { SyncCheckpoint } from "./Sync";
 import { Button, cn, Textarea } from "./ui";
@@ -34,7 +34,48 @@ export function Checkpoint({ detail, onOpenTab }: { detail: ChangeDetail; onOpen
   if (gate === "exploration" || spikeDone) return <ExplorationReview detail={detail} onOpenTab={onOpenTab} spike={spikeDone} />;
   if (gate === "proposal") return <ProposalReview detail={detail} onOpenTab={onOpenTab} />;
   if (gate === "sync") return <SyncCheckpoint detail={detail} card={(o) => <Card {...o} />} />;
+  if (detail.change.status === "needs_attention" && detail.disputes.length) return <DisputeReview detail={detail} />;
   return null;
+}
+
+/** Locked tests the implement agent says can't pass: rewrite them, or keep them and send implementation back. */
+function DisputeReview({ detail }: { detail: ChangeDetail }) {
+  const id = detail.change.id;
+  const refresh = useRefresh(id);
+  const [note, setNote] = useState("");
+  const decide = useMutation({
+    mutationFn: (decision: "rewrite" | "keep") => api.resolveDisputes(id, decision, note),
+    onSuccess: refresh,
+  });
+  const n = detail.disputes.length;
+  return (
+    <Card icon={<Scale size={16} />} kicker="Disputed tests" title={`The agent says ${n === 1 ? "a locked test can't" : `${n} locked tests can't`} pass as written`}>
+      <p className="mb-3 text-sm text-ink-soft">
+        Locked tests can't be changed by the implement agent, so it stopped instead of spending more rounds. Read its reasons (and the test in the Tests
+        tab), then decide.
+      </p>
+      <ul className="mb-4 space-y-2.5">
+        {detail.disputes.map((d) => (
+          <li key={`${d.file}::${d.test}`} className="rounded-lg border border-rule bg-card px-3.5 py-2.5 text-sm">
+            <p className="font-medium">{d.test}</p>
+            <p className="mb-1 break-all font-mono text-[12px] text-ink-faint">{d.file}</p>
+            <p className="whitespace-pre-wrap text-ink-soft">{d.reason}</p>
+          </li>
+        ))}
+      </ul>
+      <Textarea value={note} onChange={(e) => setNote(e.target.value)} rows={2} placeholder="Optional: anything the agent should know (how the test should work, or why it's right)" />
+      <div className="mt-3 flex flex-wrap items-center gap-2">
+        <Button variant="primary" onClick={() => decide.mutate("rewrite")} disabled={decide.isPending}>
+          {decide.isPending && decide.variables === "rewrite" ? <Loader2 size={14} className="animate-spin" /> : null} Rewrite the {n === 1 ? "test" : "tests"}
+        </Button>
+        <Button onClick={() => decide.mutate("keep")} disabled={decide.isPending}>
+          {decide.isPending && decide.variables === "keep" ? <Loader2 size={14} className="animate-spin" /> : null} Keep {n === 1 ? "it" : "them"}, fix the code
+        </Button>
+        <p className="text-xs text-ink-faint">Rewrite reruns from Acceptance tests, telling the agent to change only these tests and keep the others as they are.</p>
+      </div>
+      {decide.isError && <p className="mt-2 text-sm text-fail">{decide.error.message}</p>}
+    </Card>
+  );
 }
 
 function Card({ icon, kicker, title, children }: { icon: ReactNode; kicker: string; title: string; children: ReactNode }) {

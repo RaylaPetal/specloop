@@ -101,6 +101,22 @@ ${parent ? parentBlock(parent) : ""}${extra}${project.notes.trim() ? `\n## Proje
   }${guide.trim() ? `\n## From OpenSpec\n${guide.trim()}\n` : ""}`;
 }
 
+/** The OS the tests run on, which tests have to work on, and what trips them up there. */
+export function platformBlock(platform: NodeJS.Platform = process.platform): string {
+  const name = platform === "win32" ? "Windows" : platform === "darwin" ? "macOS" : platform === "linux" ? "Linux" : platform;
+  const notes =
+    platform === "win32"
+      ? `
+- A file that is open can't be read, moved, replaced or deleted by anyone else, the same process included, until it
+  is closed: an exclusive lock really is exclusive. Close or dispose every stream, file handle and watcher before the
+  code or the test touches that file again, and before cleaning up temporary folders.
+- Paths use backslashes and drive letters, and are compared without regard to case; build them with the platform's
+  path functions rather than by joining strings with "/".
+- Line endings may be CRLF; don't compare raw file text against strings with "\\n" unless the code writes it that way.`
+      : "";
+  return `\n## Platform\nTests and commands run on ${name}, so they must pass there.${notes}\n`;
+}
+
 const NO_CODE = "Do NOT modify source code or tests in this phase; only write the OpenSpec artifacts named above.";
 
 /**
@@ -244,6 +260,7 @@ spec scenarios. Return the same tasks in the JSON (id = "N.M"). ${NO_CODE}${
 
     case "tests":
       return `${h}
+${platformBlock()}
 ## Your job: acceptance tests (written BEFORE implementation)
 Read the delta specs and tasks.md, then write automated tests that encode every scenario and acceptance criterion,
 using the project's existing test framework and layout. These test files will be LOCKED after this phase: the
@@ -275,6 +292,7 @@ With a JUnit/TRX report each test is checked by name; without one, by running it
 
     case "implement":
       return `${h}
+${platformBlock()}
 ## Your job: implementation (iteration ${ctx.change.iteration})
 Implement the tasks in \`${dir}/tasks.md\` following the delta specs and \`${dir}/design.md\`.
 
@@ -286,6 +304,12 @@ While iterating, run only the locked acceptance tests and the tests nearest to t
 \`dotnet test --filter\`, \`vitest run <files>\`, \`pytest <files>\`), building once per attempt. Specloop runs the full
 suite itself, several times, right after you finish, so run it yourself at most once at the end. Fix the code, not the tests.
 Tick each task in tasks.md (\`- [x]\`) as you complete it.
+
+If, and only if, a locked test cannot pass with ANY correct implementation, report it in \`testDisputes\` (file, test
+name, and the evidence: the failure, the line of the test at fault, what the spec says). For example, a test that
+contradicts the spec, depends on something the platform doesn't allow, or checks something it can't observe.
+Specloop then stops and asks the maintainer to rewrite the test or keep it. Don't dispute a test because it is hard
+to pass, and still do your best on everything else. Leave \`testDisputes\` empty otherwise.
 ${
   state.feedback
     ? state.reviewRound

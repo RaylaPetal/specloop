@@ -4,7 +4,7 @@ import { sqliteTable, text, integer, real } from "drizzle-orm/sqlite-core";
 import { mkdirSync } from "node:fs";
 import { join } from "node:path";
 import { nanoid } from "nanoid";
-import { nextPhase, type ChangeType, type CheckpointAnswer, type CheckpointKind, type CostEstimate, type GateId, type GateMode, type Phase, type PipelineConfig, type PrState, type ProjectSetup, type TestCaseResult, type TestLabel } from "@specloop/shared";
+import { nextPhase, type ChangeType, type CheckpointAnswer, type CheckpointKind, type CostEstimate, type GateId, type GateMode, type Phase, type PipelineConfig, type PrState, type ProjectSetup, type TestCaseResult, type TestDispute, type TestLabel } from "@specloop/shared";
 import { DATA_DIR } from "./paths.js";
 
 export const projects = sqliteTable("projects", {
@@ -100,6 +100,10 @@ export interface EngineState {
   testLabels: TestLabel[];
   /** Whether each gate passed before the change, taken at the start of the tests phase; a missing key = no baseline. */
   gateBaseline: { lint?: boolean; typecheck?: boolean };
+  /** Locked tests the implement agent disputed in its latest attempt. */
+  disputes: TestDispute[];
+  /** Disputed tests the maintainer kept as written (`disputeKey`): disputing them again is ignored. */
+  keptTests: string[];
 }
 
 export const emptyState = (): EngineState => ({
@@ -124,6 +128,8 @@ export const emptyState = (): EngineState => ({
   syncBase: "",
   testLabels: [],
   gateBaseline: {},
+  disputes: [],
+  keptTests: [],
 });
 
 export const phaseRuns = sqliteTable("phase_runs", {
