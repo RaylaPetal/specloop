@@ -1,17 +1,18 @@
 import { useEffect, useState } from "react";
 import { Link, useNavigate, useSearch } from "@tanstack/react-router";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { CHANGE_TYPE_PRESETS, CHANGE_TYPES, PHASE_LABEL, type Change, type ChangeStatus, type ChangeType, type PipelineConfig, type Project } from "@specloop/shared";
+import { depthFor, exploreFor, phaseLabel, quickPipeline, stepsDone, type Change, type ChangeStatus, type ChangeType, type Depth, type PipelineConfig, type Project } from "@specloop/shared";
 import { ChevronDown, FilePen, Github, Plus, Search, TerminalSquare, Wrench, X } from "lucide-react";
 import { api, useBoardStream } from "../api";
 import { PipelineEditor } from "../components/PipelineEditor";
 import { EstimateLine } from "../components/Estimate";
 import { useNewChangeRequests } from "../components/Keys";
+import { RepoChangesSection, useRepoChanges } from "../components/RepoChanges";
 import { DemoButton } from "../components/Setup";
 import { Welcome } from "../components/Welcome";
 import { selectProject, useSelectedProject } from "../selectedProject";
 import { DeliveryPill } from "../components/Delivery";
-import { TypeBadge } from "../components/ChangeType";
+import { DepthBadge, DepthChoice, TypeBadge, TypeChoice } from "../components/ChangeType";
 import { STATUS_META, StatusPill } from "../components/status";
 import { ago, Button, cn, Dialog, Empty, Field, Input, money, Select, Textarea } from "../components/ui";
 
@@ -57,13 +58,15 @@ function ChangeCard({ c, project }: { c: Change; project?: string }) {
       <div className="mt-2 flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-ink-soft">
         <StatusPill status={c.status} />
         <TypeBadge type={c.type} />
+        {c.depth === "quick" && <DepthBadge depth="quick" />}
         <DeliveryPill change={c} />
         {c.status !== "done" && (
           <span>
-            {PHASE_LABEL[c.phase]}
+            {phaseLabel(c, c.phase)}
             {inLoop ? `, round ${c.iteration}` : ""}
           </span>
         )}
+        {c.status !== "done" && <span className="tabular-nums text-ink-faint">{stepsDone(c).done} of {stepsDone(c).total} steps</span>}
         <span className="ml-auto tabular-nums">{c.costUsd > 0 ? money(c.costUsd) : ""}</span>
       </div>
       {live && (
@@ -110,6 +113,8 @@ export function Board() {
   const projectName = (id: string) => (all ? projects.find((p) => p.id === id)?.name : undefined);
   const filtered = !!q || !!search.status;
   const inProject = allChanges.filter((c) => all || c.projectId === project?.id);
+  const shownProjects = all ? projects : project ? [project] : [];
+  const inRepo = useRepoChanges(all ? undefined : project?.id, shownProjects.length > 0).data?.changes.length ?? 0;
 
   return (
     <div className="px-8 py-7">
@@ -146,7 +151,7 @@ export function Board() {
 
       <Welcome />
 
-      {inProject.length > 0 && (
+      {(inProject.length > 0 || inRepo > 0) && (
         <div className="mb-5 flex flex-wrap items-center gap-2">
           <div className="relative w-full max-w-xs">
             <Search size={14} className="pointer-events-none absolute left-2.5 top-1/2 -translate-y-1/2 text-ink-faint" aria-hidden />
@@ -173,6 +178,9 @@ export function Board() {
           {filtered && <span className="text-sm text-ink-faint">{changes.length} of {inProject.length}</span>}
         </div>
       )}
+
+      {/* Changes in the repository have no status, so a status filter leaves them out. */}
+      {!search.status && shownProjects.length > 0 && <RepoChangesSection projects={shownProjects} all={all} q={q} />}
 
       {!projects.length ? (
         <Empty title="Add a project to get started">
@@ -250,7 +258,10 @@ export function NewChangeDialog({ open, onClose, project, parent, issuePicker = 
   // The type isn't remembered: the form opens on Feature. Explore first is a Feature's option, and is remembered.
   const [type, setType] = useState<ChangeType>("feature");
   const [explore, setExplore] = useState(() => localStorage.getItem("specloop.explore") === "1");
-  const explores = type === "spike" || (type === "feature" && explore);
+  // Quick the first time, then whatever was chosen last on this computer.
+  const [asked, setAsked] = useState<Depth>(() => (localStorage.getItem("specloop.depth") === "full" ? "full" : "quick"));
+  const depth = depthFor(type, asked);
+  const explores = exploreFor(type, explore, depth);
   const base = project.pipeline ?? settings?.pipeline;
   // The GitHub issue the change starts from (not for follow-ups).
   const [linked, setLinked] = useState<{ number: number; url: string } | null>(null);
@@ -267,6 +278,7 @@ export function NewChangeDialog({ open, onClose, project, parent, issuePicker = 
         request,
         pipeline: custom ?? undefined,
         type,
+        depth,
         explore: explores,
         parentId: parent?.id,
         issues,
@@ -349,20 +361,9 @@ export function NewChangeDialog({ open, onClose, project, parent, issuePicker = 
             </ul>
           </fieldset>
         )}
-        <fieldset>
-          <legend className="mb-1.5 text-sm font-medium">Type</legend>
-          <div className="grid gap-2 sm:grid-cols-2">
-            {CHANGE_TYPES.map((t) => (
-              <label key={t} className={cn("flex cursor-pointer items-start gap-2.5 rounded-lg border px-3 py-2.5", type === t ? "border-draft/60 bg-draft-soft/50" : "border-rule hover:border-rule-strong")}>
-                <input type="radio" name="type" className="mt-1 accent-draft" checked={type === t} onChange={() => setType(t)} />
-                <span>
-                  <span className="block text-sm font-medium">{CHANGE_TYPE_PRESETS[t].label}</span>
-                  <span className="block text-xs text-ink-faint">{CHANGE_TYPE_PRESETS[t].hint}</span>
-                </span>
-              </label>
-            ))}
-          </div>
-          {type === "feature" && (
+        {type !== "spike" && <DepthChoice value={depth} onChange={setAsked} />}
+        <TypeChoice value={type} onChange={setType}>
+          {type === "feature" && depth === "full" && (
             <label className="mt-2 flex cursor-pointer items-start gap-2 text-sm">
               <input
                 type="checkbox"
@@ -379,7 +380,7 @@ export function NewChangeDialog({ open, onClose, project, parent, issuePicker = 
               </span>
             </label>
           )}
-        </fieldset>
+        </TypeChoice>
         {base && (
           <div>
             <label className="flex items-center gap-2 text-sm">
@@ -393,7 +394,7 @@ export function NewChangeDialog({ open, onClose, project, parent, issuePicker = 
             )}
           </div>
         )}
-        <EstimateLine projectId={project.id} pipeline={custom ?? base} type={type} explore={explores} />
+        <EstimateLine projectId={project.id} pipeline={custom ?? (base && depth === "quick" ? quickPipeline(base) : base)} type={type} depth={depth} explore={explores} />
         {create.error && <p className="text-sm text-fail">{create.error.message}</p>}
         <div className="flex justify-end gap-2 pt-1">
           <Button type="button" variant="quiet" onClick={onClose}>Cancel</Button>

@@ -105,6 +105,7 @@ describe("insights: scope and helpers", () => {
       cancelled: 0,
       costUsd: 0,
       tokensIn: 0,
+      tokensCached: 0,
       tokensOut: 0,
       medianCostUsd: null,
       medianDurationMs: null,

@@ -1,8 +1,8 @@
-import { useMemo } from "react";
+import { useEffect, useMemo, useRef } from "react";
 import { Link, useNavigate, useSearch } from "@tanstack/react-router";
 import { useQuery } from "@tanstack/react-query";
 import { marked } from "marked";
-import { BookOpen, ExternalLink, Search, X } from "lucide-react";
+import { ExternalLink, Search, X } from "lucide-react";
 import type { Capability, CapabilityTrace, ProjectSpecs, RequirementTrace, TraceOp, TraceResult, TraceTest } from "@specloop/shared";
 import { api } from "../api";
 import { DeliveryPill } from "../components/Delivery";
@@ -92,15 +92,18 @@ export function Specs() {
         </Empty>
       )}
       {all && all.length > 0 && (
-        <div className="grid items-start gap-5 lg:grid-cols-[minmax(16rem,22rem)_1fr]">
-          <div className="space-y-4">
+        <div className={cn(search.cap && "grid items-start gap-5 lg:grid-cols-[18rem_minmax(0,1fr)]")}>
+          {/* Beside an opened capability the list is names only, and scrolls by itself; small screens show just the capability. */}
+          <div data-list className={cn("space-y-6", search.cap && "hidden lg:sticky lg:top-4 lg:block lg:max-h-[calc(100vh-2rem)] lg:overflow-y-auto")}>
             {!groups.length && <p className="text-sm text-ink-soft">No capability matches “{search.q}”.</p>}
             {groups.map(({ specs, caps }) => (
-              <section key={specs.project.id} className="rounded-xl border border-rule bg-sheet px-4 py-3">
-                <h2 className="text-[15px] font-semibold">{specs.project.name}</h2>
-                <p className="mb-2 text-xs text-ink-faint">
-                  {specs.error ? "" : `From ${where(specs)} · ${plural(specs.capabilities.length, "capability", "capabilities")}`}
-                </p>
+              <section key={specs.project.id}>
+                <div className="mb-2 flex flex-wrap items-baseline gap-x-3">
+                  <h2 className="text-[15px] font-semibold">{specs.project.name}</h2>
+                  <p className="text-xs text-ink-faint">
+                    {specs.error ? "" : `${q ? `${caps.length} of ` : ""}${plural(specs.capabilities.length, "capability", "capabilities")}${search.cap ? "" : `, from ${where(specs)}`}`}
+                  </p>
+                </div>
                 {specs.error ? (
                   <p className="text-sm text-fail">Couldn't read its specs: {specs.error}</p>
                 ) : !specs.capabilities.length ? (
@@ -109,45 +112,83 @@ export function Specs() {
                     archived.
                   </p>
                 ) : (
-                  <ul className="divide-y divide-rule rounded-lg border border-rule bg-card">
-                    {caps.map((c) => {
-                      const open = openProject === specs.project.id && search.cap === c.path;
-                      return (
-                        <li key={c.path}>
-                          <button
-                            className={cn("flex w-full items-start gap-3 px-3 py-2 text-left hover:bg-paper", open && "bg-draft-soft hover:bg-draft-soft")}
-                            onClick={() => setSearch({ project: specs.project.id, cap: c.path })}
-                            aria-current={open || undefined}
-                          >
-                            <BookOpen size={14} className="mt-0.5 shrink-0 text-ink-faint" aria-hidden />
-                            <span className="min-w-0 flex-1">
-                              <span className="block break-all font-mono text-[13px] text-ink">{c.path}</span>
-                              {c.purpose && <span className="line-clamp-2 block text-sm text-ink-soft">{c.purpose}</span>}
-                            </span>
-                            <span className="shrink-0 text-xs text-ink-faint tabular-nums">{plural(c.requirements.length, "requirement")}</span>
-                          </button>
-                        </li>
-                      );
-                    })}
-                  </ul>
+                  byFolder(caps).map(([folder, list]) => (
+                    <div key={folder} className="mb-4">
+                      {folder && <h3 className="mb-1.5 font-mono text-xs text-ink-soft">{folder}/</h3>}
+                      <ul className={search.cap ? "space-y-px" : "grid grid-cols-[repeat(auto-fill,minmax(min(17rem,100%),1fr))] gap-3"}>
+                        {list.map((c) => (
+                          <li key={c.path}>
+                            <CapabilityLink c={c} compact={!!search.cap} open={openProject === specs.project.id && search.cap === c.path} onOpen={() => setSearch({ project: specs.project.id, cap: c.path })} />
+                          </li>
+                        ))}
+                      </ul>
+                    </div>
+                  ))
                 )}
               </section>
             ))}
           </div>
-          <div className="min-w-0">
-            {search.cap && openProject ? (
-              <CapabilityView projectId={openProject} path={search.cap} onClose={() => setSearch({ cap: undefined })} />
-            ) : search.cap ? (
-              <NotFound path={search.cap} onClose={() => setSearch({ cap: undefined })} />
-            ) : (
-              <p className="rounded-xl border border-dashed border-rule px-5 py-8 text-center text-sm text-ink-faint">
-                Open a capability to see its requirements and what's behind each.
-              </p>
-            )}
-          </div>
+          {search.cap && (
+            <div className="min-w-0">
+              {openProject ? (
+                <CapabilityView key={`${openProject}/${search.cap}`} projectId={openProject} path={search.cap} onClose={() => setSearch({ cap: undefined })} />
+              ) : (
+                <NotFound path={search.cap} onClose={() => setSearch({ cap: undefined })} />
+              )}
+            </div>
+          )}
         </div>
       )}
     </div>
+  );
+}
+
+const baseName = (path: string) => path.slice(path.lastIndexOf("/") + 1);
+
+/** Capabilities by the folder they are in ("" for the top), in the order given. */
+function byFolder(caps: Capability[]): [string, Capability[]][] {
+  const folders = new Map<string, Capability[]>();
+  for (const c of caps) {
+    const folder = c.path.slice(0, Math.max(0, c.path.lastIndexOf("/")));
+    folders.set(folder, [...(folders.get(folder) ?? []), c]);
+  }
+  return [...folders];
+}
+
+/** One capability: a card with its purpose, or just its name and number of requirements beside an opened one. */
+function CapabilityLink({ c, compact, open, onOpen }: { c: Capability; compact: boolean; open: boolean; onOpen: () => void }) {
+  const ref = useRef<HTMLButtonElement>(null);
+  // Opened from a card or the palette: its row may be far down the list. Only the list scrolls to it, and the page starts
+  // at the top of the capability.
+  useEffect(() => {
+    const row = ref.current;
+    if (!open || !row) return;
+    row.closest("main")?.scrollTo(0, 0);
+    const list = row.closest("[data-list]");
+    if (!list) return;
+    const [r, l] = [row.getBoundingClientRect(), list.getBoundingClientRect()];
+    if (r.top < l.top || r.bottom > Math.min(l.bottom, window.innerHeight)) list.scrollTop += r.top - l.top - l.height / 3;
+  }, [open]);
+  const n = c.requirements.length;
+  if (compact)
+    return (
+      <button
+        ref={ref}
+        onClick={onOpen}
+        aria-current={open || undefined}
+        title={c.purpose ? `${c.path}: ${c.purpose}` : c.path}
+        className={cn("flex w-full items-baseline gap-2 rounded-md px-2 py-1 text-left text-[13px] hover:bg-rule/50", open ? "bg-draft-soft font-medium text-draft hover:bg-draft-soft" : "text-ink-soft")}
+      >
+        <span className="min-w-0 flex-1 truncate">{baseName(c.path)}</span>
+        <span className="shrink-0 text-xs tabular-nums text-ink-faint" title={plural(n, "requirement")}>{n}</span>
+      </button>
+    );
+  return (
+    <button onClick={onOpen} title={c.purpose || undefined} className="flex h-full w-full flex-col rounded-lg border border-rule bg-card px-3.5 py-3 text-left hover:border-ink-soft">
+      <span className="w-full break-words text-sm font-medium text-ink">{baseName(c.path)}</span>
+      {c.purpose && <span className="mt-1 line-clamp-2 text-[13px] leading-snug text-ink-soft">{c.purpose}</span>}
+      <span className="mt-auto pt-2 text-xs tabular-nums text-ink-faint">{plural(n, "requirement")}</span>
+    </button>
   );
 }
 

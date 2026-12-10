@@ -1,10 +1,30 @@
-import type { AgentConfig, AgentPhase, ChangeType, EventKind } from "@specloop/shared";
+import type { AgentConfig, AgentPhase, ChangeType, Depth, EventKind } from "@specloop/shared";
 
 export interface AgentEventIn {
   kind: EventKind;
   title: string;
   body?: string;
 }
+
+/** What an agent used: all input tokens, how many of them came from the cache, and output tokens. */
+export interface Usage {
+  costUsd: number;
+  tokensIn: number;
+  tokensCached: number;
+  tokensOut: number;
+}
+
+export const NO_USAGE: Usage = { costUsd: 0, tokensIn: 0, tokensCached: 0, tokensOut: 0 };
+
+export const addUsage = (a: Usage, b: Usage): Usage => ({
+  costUsd: a.costUsd + b.costUsd,
+  tokensIn: a.tokensIn + b.tokensIn,
+  tokensCached: a.tokensCached + b.tokensCached,
+  tokensOut: a.tokensOut + b.tokensOut,
+});
+
+/** One run's share of a session's running total. Never negative: a session that forgot its total reports only the run. */
+export const ownShare = (total: number, before: number) => (total >= before ? total - before : total);
 
 export interface AgentRunRequest {
   phase: AgentPhase;
@@ -19,22 +39,24 @@ export interface AgentRunRequest {
   config: AgentConfig;
   /** Continue this agent session (same agent and model) instead of starting fresh. */
   resumeSessionId?: string;
+  /** What earlier runs of the continued session were charged. Agents report running totals on a continued session. */
+  sessionUsage?: Usage;
   /** Give the session library docs (Context7, when installed). */
   docs: boolean;
   /** Reviewer runs read-only. */
   readOnly: boolean;
   signal: AbortSignal;
   /** Context for the fake adapter / logging. */
-  meta: { changeSlug: string; iteration: number; changeDir: string; changeType: ChangeType };
+  meta: { changeSlug: string; iteration: number; changeDir: string; changeType: ChangeType; depth: Depth };
   onEvent: (e: AgentEventIn) => void;
+  /** An action started that is only recorded once it has finished (Codex commands and tool calls). */
+  onStep?: (s: { kind: "command" | "tool"; title: string }) => void;
 }
 
-export interface AgentRunResult {
+/** A run's answer and its own usage (never a session's running total). */
+export interface AgentRunResult extends Usage {
   output: unknown;
   sessionId: string;
-  costUsd: number;
-  tokensIn: number;
-  tokensOut: number;
 }
 
 export interface AgentAdapter {

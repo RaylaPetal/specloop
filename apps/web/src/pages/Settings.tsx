@@ -3,7 +3,7 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Link } from "@tanstack/react-router";
 import { DEFAULT_PIPELINE, type PipelineConfig } from "@specloop/shared";
 import { api, type LimitKey, type Limits } from "../api";
-import { PipelineEditor } from "../components/PipelineEditor";
+import { PipelineEditor, withLoop } from "../components/PipelineEditor";
 import { MachinePanel, ToolsPanel } from "../components/Setup";
 import { ThemeSelect } from "../components/ThemeSelect";
 import { AGENT_LABEL } from "../components/status";
@@ -23,7 +23,8 @@ export function Settings() {
   }, [data]);
 
   const save = useMutation({
-    mutationFn: () => api.saveSettings({ pipeline: pipeline!, editor }),
+    // The agents are set on their own page, maybe in another window since this one loaded.
+    mutationFn: async () => api.saveSettings({ pipeline: withLoop((await api.settings()).pipeline, pipeline!), editor }),
     onSuccess: (s) => qc.setQueryData(["settings"], s),
   });
   const dirty = !!data && (JSON.stringify(data.pipeline) !== JSON.stringify(pipeline) || data.editor !== editor);
@@ -35,10 +36,13 @@ export function Settings() {
       <p className="mb-6 text-sm text-ink-soft">Defaults for new changes. Projects and single changes can override them.</p>
 
       <section className="mb-6 rounded-xl border border-rule bg-sheet p-5">
-        <h2 className="mb-1 font-semibold">Agents for each step</h2>
-        <p className="mb-4 text-sm text-ink-soft">Mixing vendors helps: the reviewer catches more when it isn't the model that wrote the code.</p>
-        <PipelineEditor value={pipeline} onChange={setPipeline} agents={agents} />
-        <button className="mt-4 text-sm text-draft hover:underline" onClick={() => setPipeline(structuredClone(DEFAULT_PIPELINE))}>
+        <h2 className="mb-1 font-semibold">How changes run</h2>
+        <p className="mb-4 text-sm text-ink-soft">
+          Which agent and model does each step, with its instructions and skills, is on the{" "}
+          <Link to="/agents" className="text-draft hover:underline">Agents</Link> page.
+        </p>
+        <PipelineEditor show="loop" value={pipeline} onChange={setPipeline} agents={agents} />
+        <button className="mt-4 text-sm text-draft hover:underline" onClick={() => setPipeline(withLoop(pipeline, structuredClone(DEFAULT_PIPELINE)))}>
           Reset to recommended
         </button>
       </section>

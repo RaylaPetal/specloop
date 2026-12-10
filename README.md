@@ -2,8 +2,9 @@
 
 A local orchestrator for spec-driven AI development. You describe a change; Claude and/or Codex agents write the
 proposal, design and task list, write acceptance tests that then get **locked**, and implement in a loop until
-the locked tests pass several times in a row and a second agent approves the diff. Everything happens on a
-dedicated git worktree and branch, so your own checkout is never touched.
+the locked tests pass several times in a row and a second agent approves the diff. Agents work in a dedicated git
+worktree, never in your checkout, and the code stays on its own branch. Only the change's spec is committed to your local
+base branch, so you can read and edit the plan there; that is [a setting](#specs-on-the-base-branch), and nothing is pushed.
 
 Runs only on your machine: the server binds to `127.0.0.1`, state lives in a SQLite file under `data/`, and the
 agents use the Claude Code / Codex logins you already have.
@@ -51,7 +52,7 @@ What the app does differently from `pnpm start`:
 
 - data lives in the app's own folder (`~/.config/Specloop` on Linux, `~/Library/Application Support/Specloop` on
   macOS, `%APPDATA%/Specloop` on Windows); **File → Open data folder / Open logs** in the menu;
-- **View → Inbox** (Ctrl+I, Cmd+I on macOS) opens the inbox, **View → Insights** the Insights page and **View → Specs** the Specs page;
+- **View → Inbox** (Ctrl+I, Cmd+I on macOS) opens the inbox, **View → Insights** the Insights page, **View → Specs** the Specs page and **View → Agents** the Agents page;
 - it loads PATH from your login shell, since apps started from a menu don't get it (so `git`, `dotnet`, `gh` and
   nvm's `node` are found), and falls back to Electron's own Node when there is no `node` at all, and to the npm
   bundled with the app when there is no `npm` (so project setup can install its tools on a machine without Node.js);
@@ -95,21 +96,24 @@ Adding a project runs a setup in the background (rerun it any time from the proj
    detected stack written to `openspec/config.yaml` as project context.
 4. **PR**: pushes the branch and opens a PR with `gh`. Without a remote or `gh`, merge `specloop/setup` locally.
 
-Changes don't wait for that PR: until it's merged, each change merges `specloop/setup` into its own branch.
+Changes don't wait for that PR: until it's merged, each change merges `specloop/setup` into its own branch and keeps its
+spec there (see [Specs on the base branch](#specs-on-the-base-branch)).
 
 For development with hot reload: `pnpm dev` (UI on :5317, API on :4317).
 
 ## How a change runs
 
+These are the steps of a **Full** change. A **Quick** one merges the spec steps; see [Quick and Full](#quick-and-full).
+
 | Step | Default agent | What happens |
 |---|---|---|
 | *Explore (optional)* | Claude, high | An option of a Feature, ticked in "New change" (a Spike always explores). Writes `exploration.md`: findings, approaches, a recommendation and open questions, then **pauses** so you can answer before the proposal |
 | Proposal | Claude, high | Writes `openspec/changes/<slug>/proposal.md` (from the exploration and your answers, if any) |
-| *Proposal review* | you | On by default. A short summary of the proposal: **accept**, **edit** it (committed on the branch), or **request changes** (the agent revises it), until you accept |
+| *Proposal review* | you | On by default. A short summary of the proposal: **accept**, **edit** it (committed with the spec), or **request changes** (the agent revises it), until you accept |
 | Specs & design | Claude, high | Delta specs (`specs/<capability>/spec.md`, requirements + scenarios) and `design.md` |
 | Tasks | Claude, medium | `tasks.md` with testable acceptance criteria; must pass `openspec validate --strict` (2 automatic fixes, then you) |
 | *(optional spec approval)* | you | Pause to read the full spec and override decisions |
-| Acceptance tests | Codex, high | Writes tests for every criterion and labels each one (`new` or `keeps`). Specloop runs them **red-before-green** (no feature code yet): mismatches go back to the agent (2 automatic retries, then *Needs you*). Then it commits them and **locks** them by hash |
+| Acceptance tests | Codex, high | The change gets its branch. Writes tests for every criterion and labels each one (`new` or `keeps`). Specloop runs them **red-before-green** (no feature code yet): mismatches go back to the agent (2 automatic retries, then *Needs you*). Then it commits them and **locks** them by hash |
 | Implement | Claude, medium | Writes code until the tests pass. Edits to locked tests are reverted and reported back |
 | Verify | runner | Runs the setup command, then the full suite N times (default 3), then the project's lint and typecheck commands once. All runs must pass, and no blocking gate may fail |
 | Review | Codex, high | Read-only review of `git diff base...HEAD` against the spec |
@@ -118,6 +122,21 @@ For development with hot reload: `pnpm dev` (UI on :5317, API on :4317).
 Every phase gets OpenSpec's own guidance from the CLI: `openspec instructions <artifact>` for spec phases,
 `openspec instructions apply` for implementation, and the project context and rules from
 `openspec/config.yaml` for tests and review.
+
+**What each step is given**, so agents don't spend turns looking it up:
+
+- Acceptance tests, Implement and Review get the text of the change's tasks, delta specs, design and proposal in the
+  prompt. Past 60,000 characters, whole documents are included while they fit and the rest are listed by path.
+- Review also gets the code diff, or the changed files with line counts when the diff is longer than 60,000 characters.
+- The spec steps and Acceptance tests leave short notes for later steps (which files matter, what to reuse, how to build
+  and test), at most 3,000 characters each. **Rerun from…** drops the notes of the steps it runs again.
+- The tasks shown in Specloop and the pull request are read from `tasks.md`; agents don't repeat them in their answer.
+
+Sessions carry only what the step uses. Claude gets tools for reading, searching, running commands and (except Review)
+editing, plus Specloop's tools, the MCP servers in the repository's `.mcp.json` (`${VAR}` and `${VAR:-default}` are
+expanded; a broken file is a warning) and the skills in its `.claude/skills`. Codex gets the same MCP servers (not SSE
+ones) and the repository's own skills. Your personal connectors, plugins, MCP servers and skills aren't passed on, and
+neither are the `openspec-*` workflow skills, whose job the steps already do. Your global configuration isn't changed.
 
 Failures loop back to Implement with compact feedback: failing test names, assertion messages, an output tail,
 flaky tests, failing blocking gates and the reviewer's blocking issues. If the same failure fingerprint repeats, the change **escalates**
@@ -141,7 +160,102 @@ All steps run unattended. Whenever an agent hits an ambiguity or a conflict, it 
 codebase and decide, recording each call with evidence and a confidence score. Low-confidence calls are
 highlighted in the Decisions tab, where you can override them. Overrides are fed into every later prompt.
 
-Agent, model, effort and budget are configurable per step: globally (Settings), per project, or per change.
+Agent, model, effort and budget are configurable per step: globally ([Agents](#agents)), per project, or per change.
+
+### Agents
+
+Four agents do the work, each with its own steps. The **Agents** page sets who they run on and what they should always know.
+
+| Agent | Steps |
+| --- | --- |
+| Spec writer | Explore, Proposal, Specs & design, Tasks, and a Quick change's whole spec |
+| Tester | Acceptance tests |
+| Implementer | Implement, and the escalation when it is stuck |
+| Reviewer | Review |
+
+- **Model, effort and budget** per step. New changes start with them; existing changes keep theirs.
+- **Standing instructions**, up to 8,000 characters, go to that agent only. They apply from the next step it starts, in
+  running changes too. Pick a project in the menu to add instructions for it: the agent gets the ones for all projects
+  first, then the project's, which win where they disagree.
+- **Skills** are folders with a `SKILL.md`. The repository's own (`.claude/skills`, `.agents/skills`) are on for every
+  agent, and can be turned off per agent in a project. Yours (`~/.claude/skills`, `~/.codex/skills`, `~/.agents/skills`)
+  are off until you give them to an agent, for all projects or one. Claude and Codex get them the same way: a list with
+  each skill's description and where to read it. One that can't be found gives a warning, and the step runs without it.
+  OpenSpec's workflow skills aren't listed, since the steps already do that work.
+- **Built-in instructions** shows what Specloop itself tells each step. You can't edit it.
+
+Instructions and skills can't unlock the acceptance tests or skip a check or a checkpoint: edits to locked tests are still
+reverted. A step that used them says so in its Activity.
+
+### Quick and Full
+
+"New change" also asks how much process the change gets. It starts on **Quick** and remembers your last choice on this
+computer. Through the API a change is Full unless the request says `"depth": "quick"`.
+
+| | Quick | Full |
+|---|---|---|
+| Spec | one run writes the proposal, the delta specs the type needs, the tasks, and `design.md` only for a real decision | Proposal, Specs & design and Tasks as separate steps |
+| Explore | no | an option of a Feature |
+| Stops for you before code | once, for the whole spec, when the proposal review or the spec approval is on | at each one that is on |
+| Effort | capped at medium, and at low for Review | as configured |
+| Passing runs in Verify | at most 2 | as configured |
+| Acceptance tests, red-before-green, lock, gates, Review | the same | the same |
+
+The caps only lower settings, never raise them, and don't touch agents chosen for that change only. The spec must pass
+`openspec validate --strict` as in Full; problems go back to the spec agent twice, then to you. **Request changes** at
+the stop revises all the documents together. A Spike is always Full: it only explores.
+
+If a change turns out bigger than it looked, **Rerun from… → Spec → Run as Full** runs the separate steps with the
+settings it would have had, starting from the documents already written. A Full change can't become Quick.
+
+### Specs on the base branch
+
+A change is planned on the project's base branch and built on its own. After each spec step, Specloop commits
+`openspec/changes/<slug>/` to your **local** base branch (`main`, say). It never pushes, and the commit holds nothing
+else: staged, unstaged and untracked work in your checkout stays as it is, whichever branch is checked out. The change page
+says **planning on main** until Acceptance tests start; then the change's branch is made from that commit, and everything
+after (tests, code, ticked tasks, the archive) happens there.
+
+- **Edit the spec in your editor** whenever you like. Before its next step, Specloop commits your edits of that folder and
+  works from them. A file you edit *while* a step runs is kept, uncommitted, and the change warns you.
+- **During a merge, rebase, cherry-pick or revert** of the base branch nothing is committed to it. The change goes on and
+  publishes its spec at a later step.
+- **Pull requests:** spec commits your remote doesn't have yet would be part of a new pull request, so its page tells you to
+  push the base branch first. If you **squash-merge**, push the base branch before opening the pull request: your local
+  branch and the remote then agree on the spec, and the next pull is clean. Either way, once the merged change is in your
+  local base branch, Specloop removes the open copy of a spec whose archived copy arrived, with a commit of its own.
+- **Deleting or stopping** a change offers to remove its spec from the base branch. Otherwise it stays, and a deleted
+  change's spec is listed as [a change in the repository](#changes-in-the-repository).
+- **Names** don't collide: a second "Add slugify" becomes `add-slugify-2`. Spec commits don't make other changes look
+  behind the base branch.
+
+Specs stay on the change's branch when the project's **Keep specs on main** setting is off (it is on by default, and applies
+to changes created afterwards), and when the base branch has no OpenSpec setup yet. A repository that git-ignores
+`openspec/` keeps them in your checkout, outside git. A Spike isn't published unless you continue it as a feature. Changes
+from before this feature finish the way they started.
+
+### Changes in the repository
+
+OpenSpec changes you start yourself, with `/opsx:propose` in your editor for example, show on the board under **Open in
+the repository**: every folder in `openspec/changes/` that isn't archived and that no Specloop change owns, from your
+checkout (committed or not) and from the base branch. A card shows its documents, ticked tasks, when it was last edited and
+whether it is committed, and follows your edits within 15 seconds. A project whose repository can't be read is named below
+the list. Click a card to read the documents.
+
+**Implement with Specloop** hands it to the agents: choose its type, depth and agents. Uncommitted documents are committed
+to the base branch first. It starts at the first step whose documents are missing:
+
+| It has | Full | Quick |
+|---|---|---|
+| no proposal | Proposal | Spec |
+| a proposal only | your review of it, then Specs & design | Spec, completing what is there |
+| specs, no tasks | Tasks | Spec, completing what is there |
+| everything, and it validates | Acceptance tests, documents unchanged | the same |
+| everything, but it doesn't validate | Tasks, with the problems | Spec, with the problems |
+
+If tasks are already ticked, code for them may exist. Commit it to the base branch first. The new tests are then locked
+**without** the red-before-green check, which the change says, and Implement goes on with the unticked tasks. A change can
+be taken over once, and not as a Spike.
 
 ### Change types
 
@@ -162,7 +276,7 @@ back to the tests agent twice, then *Needs you*.
 
 A finished spike shows its exploration with **Continue as feature** (also in the command palette): with your optional
 answers, the same change becomes a Feature that explored and goes on to the proposal, exactly like answering a
-Feature's Explore pause. Its branch, worktree and history stay.
+Feature's Explore pause. Its branch, worktree and history stay, and its documents go to the base branch from then on.
 
 ### Inbox
 
@@ -195,7 +309,8 @@ setup installs the latest. With an older one, validation fails and the change st
 
 ## Working with your editor
 
-Each change lives in `data/worktrees/<id>` on branch `specloop/<slug>-<id>`. **Open in editor** opens that folder
+Each change lives in `data/worktrees/<id>`, on branch `specloop/<slug>-<id>` once it is being built. While it is planned
+you can also read and edit its spec in your own checkout, in `openspec/changes/<slug>/`. **Open in editor** opens that folder
 (and the clicked file from the diff view) with the command set in Settings (`code`, `zed`, `rider`, …).
 
 When a change is done, **Push & open PR** pushes the branch (to `origin`, or the repo's only remote) and opens a
@@ -304,17 +419,38 @@ the same message as **Push & open PR**, the problem is logged on the change once
 Most of a change's cost is the acceptance tests and implementation: every agent step resends the whole conversation,
 so cost grows with the number of steps and the model's price. Specloop:
 
-- offers **cost profiles** in Settings (Economy: Sonnet everywhere; Balanced: Opus only for specs & design; Max);
+- runs small changes as **[Quick](#quick-and-full)**: one spec run instead of three, and lighter settings;
+- offers **cost profiles** on the Agents page (Economy: Sonnet everywhere; Balanced: Opus only for specs & design; Max);
 - has implementation run only the locked tests while iterating, since Verify runs the full suite anyway;
-- continues one agent session across Explore → Proposal → Specs & design → Tasks when they use the same agent and
-  model, instead of re-reading the code in every phase;
-- gives each phase only the tools it needs (Context7 only for design, tests and implementation, plus a dependency
-  upgrade's proposal, which reads the changelog; no web tools or subagents);
+- continues one agent session across Proposal → Specs & design → Tasks when they use the same agent, model and effort
+  and the step before ended less than 50 minutes ago. After that the provider's cache is gone, and a new session that
+  reads the documents costs less than sending the old one again. Explore's session is never continued;
+- gives each phase only the tools it needs (no web tools, subagents or personal connectors; Context7 for the spec steps,
+  tests and implementation), and puts the documents and the diff in the prompt;
 - runs only the steps a change's type needs (a bugfix skips Explore and Specs & design, a spike runs Explore only);
 - can stop a change at a **cost cap** (Settings → Cost cap per change; resuming allows another cap's worth);
 - shows cost, tokens, steps and time per phase in the Activity tab.
 
+**How tokens are counted.** New input (including what is written to the cache), input read from the cache, and output are
+shown apart, since cached input costs about a tenth of new input. Runs from before this was recorded show one input
+total. When a step continues a session, agents report the session's running total; Specloop charges the step only for its
+own part. Versions before this charged the whole total to each step, so costs and estimates based on older changes can be
+high until newer ones replace them. Stored figures aren't corrected.
+
 ### Watching runs
+
+A change's page shows its steps as a flow: which are done, which one runs, what is still to come, and the checkpoints
+where it stops for you, with each step's time and cost over all its runs. Once the fix loop starts, the way back to
+Implement shows the round, e.g. **Round 2 of 5**. Choose a step that has run to see only its activity; **Show all** brings
+the rest back. Below it, **3 of 8 tasks** opens the task list.
+
+While an agent works, a bar stays in view with the step, what the agent is doing right now, how long the step has been
+running, and the five latest actions (**Latest** hides them).
+
+**Activity** has one group per run, newest first; only the latest is open. Three or more commands, file edits and tool
+calls in a row fold into one line such as "12 commands, 3 files". Messages, tests, warnings and errors always have their
+own line, and the **Files and commands** filter shows every action. Switch to **Oldest first** if you prefer; it is
+remembered on that computer.
 
 The tab title counts the items in your [inbox](#inbox), e.g. `(2) Specloop`. Turn on notifications in the sidebar to
 get a desktop notification when something lands in the inbox (exploration, proposal, spec approval, sync conflicts, a
@@ -327,10 +463,10 @@ and lets you tick them off as reviewed. **Rerun from…** takes an optional inst
 The **Changes** board has a search box (title, request, slug and branch), a status filter, and a project menu with
 **All projects**. The filters live in the URL, so a filtered board survives a reload and can be bookmarked.
 **Finished** holds done changes that haven't shipped. Shipped and cancelled changes go in a collapsed **Shipped and
-cancelled** section, newest first, 20 at a time. A running card shows what its agent is doing now (the latest tool
+cancelled** section, newest first, 20 at a time. An unfinished card counts its steps (4 of 7 steps), and a running one shows what its agent is doing now (the latest tool
 call, command or file edit).
 
-The sidebar starts with the **Inbox**, with its count, then Changes, Insights, Specs, Projects and Settings.
+The sidebar starts with the **Inbox**, with its count, then Changes, Insights, Specs, Agents, Projects and Settings.
 
 **Ctrl+K** (**Cmd+K** on macOS) opens the command palette: go to a change, a project or a page (the Inbox, Insights and
 Specs too), start a **New change from GitHub issue**, or act on the change you're looking at (approve, pause, resume, follow up, continue a spike as a feature,
@@ -356,7 +492,7 @@ Shortcuts don't fire while you type in a field.
   its commits. Delivering the follow-up delivers both. The two pages link to each other.
 - **Specs** (in the sidebar, the command palette and the desktop app's View menu) lists every project's OpenSpec
   capabilities, grouped by project, with a search over paths, purposes and requirement names and a project filter
-  (both kept in the URL). Capabilities are read from the base branch, or from your checkout when `openspec/` is
+  (both kept in the URL). They show as cards by folder; opening one puts it beside a list of names. Capabilities are read from the base branch, or from your checkout when `openspec/` is
   git-ignored. Each project on the Projects page links to its own (**Specs · N capabilities**, or **No specs yet**).
   Explore and propose are given the capabilities whose names, requirements or purpose match the request.
   Opening a capability shows its purpose, how many requirements have no tests, and each requirement with its text and
@@ -374,8 +510,8 @@ Shortcuts don't fire while you type in a field.
   the new name (rewording a requirement without it starts a new history), and a `## REMOVED Requirements` entry drops
   it. Cancelled changes are left out. A change's delta specs are read from its worktree, the copy kept when its
   worktree was removed, your checkout (local specs) or its branch.
-- The new-change form shows an **estimated cost** range. It counts only the steps the chosen type runs, and updates when
-  you change the type. Each step's range comes from what it cost this project's
+- The new-change form shows an **estimated cost** range. It counts only the steps the chosen type and depth run, and updates when
+  you change them. A Quick spec run and a Full proposal keep separate histories. Each step's range comes from what it cost this project's
   finished changes with the same agent and model (any type), or all projects' when there are fewer than 3. Steps with no history
   are named and left out. The form warns when the range goes past the cost cap. A finished change's summary shows the
   estimate next to what it spent.
@@ -385,7 +521,7 @@ Shortcuts don't fire while you type in a field.
 **Insights** (in the sidebar, the command palette and the desktop app's View menu) shows figures across changes, all
 computed on the server from what Specloop already records:
 
-- **totals**: changes finished, shipped and cancelled, spend and tokens, and the median cost and time (created to
+- **totals**: changes finished, shipped and cancelled, spend and tokens (new input, cached input and output), and the median cost and time (created to
   finished, waiting included) of the changes finished in the period;
 - **cost per week** (weeks start Monday, local time; empty weeks show as zero) and **cost per step** (agent steps only,
   each with its share);

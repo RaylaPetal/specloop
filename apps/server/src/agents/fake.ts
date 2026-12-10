@@ -125,8 +125,10 @@ Hand-written helper with a \`maxLength\` option.
 
 const TASKS = `## 1. Slugify
 
-- [ ] 1.1 Implement slugify (verify: separator, accent and trim tests pass)
-- [ ] 1.2 Support maxLength (verify: truncation test passes)
+- [ ] 1.1 Implement slugify
+  - lowercase words joined by single dashes, accents stripped, separators collapsed and trimmed
+- [ ] 1.2 Support maxLength
+  - no trailing dash after truncation
 `;
 
 /** One label per test in TESTS: all new behaviour, so the file fails before implementation (src/slugify.js is missing). */
@@ -224,10 +226,20 @@ export const fakeAdapter: AgentAdapter = {
         await step("thinking", "Thinking", "No existing slug helper. README promises URL-safe slugs; the CLI calls a missing util.");
         await put(cwd, `${dir}/proposal.md`, type === "upgrade" ? UPGRADE_PROPOSAL : PROPOSAL);
         await step("file", "Write", `${dir}/proposal.md`);
+        // Quick: the whole spec in this run.
+        if (meta.depth === "quick") {
+          if (!keeps) {
+            await put(cwd, `${dir}/specs/slugify/spec.md`, SPEC);
+            await step("file", "Write", `${dir}/specs/slugify/spec.md`);
+          }
+          await put(cwd, `${dir}/tasks.md`, TASKS);
+          await step("file", "Write", `${dir}/tasks.md`);
+        }
         output = {
           summary: "Add a slugify utility for URL-safe identifiers.",
           affectedAreas: ["src/slugify.js"],
           risks: ["Unicode edge cases"],
+          handoff: "src/cli.js is the only caller; no slug helper exists to reuse.",
           decisions: [
             decision("README says 'ASCII slugs' but CLI accepts unicode titles", "Transliterate accents, drop other non-ASCII", "src/cli.js passes raw titles; README.md L12", 0.82),
           ],
@@ -243,6 +255,9 @@ export const fakeAdapter: AgentAdapter = {
         await step("file", "Write", `${dir}/design.md`);
         output = {
           summary: "Pure function, no dependencies.",
+          affectedAreas: [],
+          risks: [],
+          handoff: "",
           decisions: [decision("Default max length?", "80 chars", "Matches the DB column size in schema.sql", 0.55)],
         };
         break;
@@ -255,10 +270,10 @@ export const fakeAdapter: AgentAdapter = {
         await put(cwd, `${dir}/tasks.md`, TASKS);
         await step("file", "Write", `${dir}/tasks.md`);
         output = {
-          tasks: [
-            { id: "1.1", title: "Implement slugify", acceptanceCriteria: ["lowercase + dashes", "strip accents", "collapse separators", "trim separators"] },
-            { id: "1.2", title: "Support maxLength", acceptanceCriteria: ["no trailing dash after truncation"] },
-          ],
+          summary: "Two tasks: the helper, then truncation.",
+          affectedAreas: [],
+          risks: [],
+          handoff: "",
           decisions: [],
         };
         break;
@@ -271,9 +286,9 @@ export const fakeAdapter: AgentAdapter = {
           testCommand:
             "node --test --test-reporter=junit --test-reporter-destination=junit.xml --test-reporter=spec --test-reporter-destination=stdout 'test/**/*.test.js'",
           junitPath: "junit.xml",
-          coverage: [{ criterion: "collapse separators", tests: ["collapses repeated separators"] }],
           tests: keeps ? KEEPS_LABELS : LABELS,
           fileCommand: "node --test --test-reporter=junit --test-reporter-destination=junit.xml {files}",
+          handoff: "Tests run with Node's built-in runner; no dependencies to install.",
           decisions: [],
         };
         break;
@@ -317,6 +332,6 @@ export const fakeAdapter: AgentAdapter = {
         };
         break;
     }
-    return { output, sessionId: `fake-${req.phase}-${meta.iteration}`, costUsd: 0.01, tokensIn: 1200, tokensOut: 300 };
+    return { output, sessionId: `fake-${req.phase}-${meta.iteration}`, costUsd: 0.01, tokensIn: 1200, tokensCached: 800, tokensOut: 300 };
   },
 };

@@ -7,7 +7,7 @@
     "build": "pnpm --filter @specloop/web build",
     "start": "pnpm build && pnpm --filter @specloop/server start",
     "typecheck": "pnpm -r typecheck",
-    "test": "pnpm --filter @specloop/server test",
+    "test": "pnpm --filter @specloop/server --filter @specloop/web --workspace-concurrency=1 test",
     "demo": "pnpm --filter @specloop/server demo",
     "desktop": "pnpm --filter @specloop/desktop start",
     "desktop:dist": "pnpm --filter @specloop/desktop dist"

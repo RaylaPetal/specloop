@@ -1,5 +1,5 @@
 // What a change will likely cost, from what the same phases cost earlier changes (same agent and model).
-import { AGENT_PHASES, changePhases, type AgentPhase, type Change, type CostEstimate, type PipelineConfig } from "@specloop/shared";
+import { AGENT_PHASES, changePhases, type AgentPhase, type CostEstimate, type PipelineConfig, type StepsOf } from "@specloop/shared";
 import type { Store } from "./store.js";
 
 /** Fewer finished changes than this in the project → use all projects' history for that phase. */
@@ -19,7 +19,7 @@ export function percentile(sorted: number[], p: number): number {
  * finished changes (this project first, all projects below 3 samples), summed. History is shared by all types.
  * Steps with no history at all are left out and named. Null when no step has any history.
  */
-export function estimateCost(store: Store, projectId: string, pipeline: PipelineConfig, change: Pick<Change, "type" | "explore">): CostEstimate | null {
+export function estimateCost(store: Store, projectId: string, pipeline: PipelineConfig, change: StepsOf): CostEstimate | null {
   const phases = changePhases(change).filter((p): p is AgentPhase => (AGENT_PHASES as readonly string[]).includes(p));
   let low = 0;
   let high = 0;
@@ -27,10 +27,10 @@ export function estimateCost(store: Store, projectId: string, pipeline: Pipeline
   const scopes = new Set<"project" | "all">();
   for (const phase of phases) {
     const cfg = pipeline.phases[phase];
-    let totals = store.phaseTotals(phase, cfg.agent, cfg.model, projectId);
+    let totals = store.phaseTotals(phase, cfg.agent, cfg.model, projectId, change.depth);
     let scope: "project" | "all" = "project";
     if (totals.length < MIN_SAMPLES) {
-      const all = store.phaseTotals(phase, cfg.agent, cfg.model);
+      const all = store.phaseTotals(phase, cfg.agent, cfg.model, undefined, change.depth);
       if (all.length > totals.length) {
         totals = all;
         scope = "all";

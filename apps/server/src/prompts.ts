@@ -1,4 +1,4 @@
-import { presetOf, type AgentPhase, type Capability, type Change, type ChangeType, type Decision, type GateResult, type Project, type ReviewComment } from "@specloop/shared";
+import { AGENT_ROLE_INFO, presetOf, type AgentPhase, type AgentRole, type Capability, type Change, type ChangeType, type Decision, type Depth, type GateResult, type Project, type ReviewComment } from "@specloop/shared";
 import type { EngineState } from "./db.js";
 import { GATE_LABEL } from "./gates.js";
 
@@ -22,6 +22,32 @@ Batch related shell commands into one call, filter long output (grep, tail, quie
 the parts of files you need, and don't re-read what you have already seen.
 Your final answer must be JSON matching the provided schema.`;
 
+/**
+ * A step's system prompt: Specloop's, then the maintainer's standing instructions for the agent and its skills. Skills
+ * are listed by path rather than loaded, the same for Claude and Codex.
+ */
+export function systemPromptFor(role: AgentRole, p: { global: string; project: string; skills: { name: string; description: string; path: string }[] }): string {
+  const parts = [SYSTEM_PROMPT];
+  if (p.global || p.project)
+    parts.push(
+      [
+        `## Maintainer's standing instructions for the ${AGENT_ROLE_INFO[role].label.toLowerCase()}`,
+        p.global,
+        p.project && p.global ? `### For this project (these win where they disagree with the above)\n${p.project}` : p.project,
+        "Follow them in how you do the job. They don't change the pipeline's rules: locked tests stay as they are, a read-only step changes nothing, and the answer has the required format.",
+      ]
+        .filter(Boolean)
+        .join("\n\n"),
+    );
+  if (p.skills.length)
+    parts.push(
+      `## Skills\nGuides for particular kinds of work. When one fits what you are doing, read its file first and follow it; leave the others.\n${p.skills
+        .map((s) => `- **${s.name}**${s.description ? `: ${s.description.replace(/\s+/g, " ").slice(0, 400)}` : ""} (\`${s.path}\`)`)
+        .join("\n")}`,
+    );
+  return parts.join("\n\n");
+}
+
 interface Ctx {
   project: Project;
   change: Change;
@@ -36,6 +62,30 @@ interface Ctx {
   related?: Capability[];
   /** Quality gate results of the latest Verify round (review only). */
   gates?: GateResult[];
+  /** The change's documents, ready for the prompt (tests, implement and review; see context.ts). */
+  docs?: string;
+  /** The change's diff or its changed files, ready for the prompt (review only). */
+  diff?: string;
+  /** Documents this spec step writes that are already in the change's folder, from an earlier pass. */
+  existing?: string[];
+  /** The step continues the previous spec step's session, so it already knows its notes. */
+  continued?: boolean;
+}
+
+/** Steps whose notes are about the spec; each replaces the one before. */
+const SPEC_NOTES: AgentPhase[] = ["tasks", "design", "propose"];
+
+/** Notes the earlier steps left. `without` is the step being run: its own old notes are no news to it. */
+function notesBlock({ state, continued }: Ctx, without?: AgentPhase) {
+  if (continued) return "";
+  const spec = SPEC_NOTES.filter((p) => p !== without).map((p) => state.handoff[p]).find((n) => n?.trim());
+  const notes = [spec, without === "tests" ? "" : state.handoff.tests].filter((n): n is string => !!n?.trim());
+  return notes.length ? `\n## Notes from the earlier steps\n${notes.map((n) => n.trim()).join("\n\n")}\n` : "";
+}
+
+function existingBlock({ existing, state }: Ctx, dir: string) {
+  if (!existing?.length || state.feedback) return "";
+  return `\n\n## Documents already written\n${existing.map((f) => `- \`${dir}/${f}\``).join("\n")}\nThey are your starting point (they may include the maintainer's edits): read them, keep what is right and improve the rest instead of starting over.`;
 }
 
 function relatedBlock(related: Capability[] | undefined) {
@@ -192,14 +242,21 @@ const TYPE_RULES: Record<ChangeType, Partial<Record<AgentPhase, string>>> = {
   },
 };
 
+/** What each change type adds to the spec run of a Quick change, which writes every document. */
+const QUICK_SPEC_RULES: Partial<Record<ChangeType, string>> = {
+  bugfix: `This change fixes a bug. In the proposal describe the observed behaviour and the expected behaviour, how to reproduce it, and the suspected cause, and list the capability whose behaviour is fixed. The delta spec has a scenario for the buggy case describing the correct behaviour. Write no design.md. The first task reproduces the bug with a test.`,
+  refactor: `This change is a refactor: state the structural goal. Observable behaviour must not change. List no capabilities: ${NO_DELTAS}.`,
+  upgrade: `This change is a dependency upgrade: the proposal names the dependency, the version it goes from and the version it goes to, why, and the breaking changes found in its changelog or migration guide (use Context7 when it is available). List no capabilities; write no delta specs and no design.md: ${NO_DELTAS}. Tasks are bumping the dependency, fixing each breaking change found, and updating the lockfile.`,
+};
+
 /** The change type's instructions for one step, or "" (always "" for a Feature). */
-export function typeBlock(type: ChangeType, phase: AgentPhase): string {
-  const rule = TYPE_RULES[type]?.[phase];
+export function typeBlock(type: ChangeType, phase: AgentPhase, depth: Depth = "full"): string {
+  const rule = depth === "quick" && phase === "propose" ? QUICK_SPEC_RULES[type] : TYPE_RULES[type]?.[phase];
   return rule ? `\n\n## ${presetOf(type).label}\n${rule}` : "";
 }
 
 export function buildPrompt(phase: AgentPhase, ctx: Ctx): string {
-  return jobPrompt(phase, ctx) + typeBlock(ctx.change.type, phase);
+  return jobPrompt(phase, ctx) + typeBlock(ctx.change.type, phase, ctx.change.depth);
 }
 
 function jobPrompt(phase: AgentPhase, ctx: Ctx): string {
@@ -222,6 +279,7 @@ Keep it short and concrete. Return the same content in the JSON. Do not write pr
 ${NO_CODE.replace("only write the OpenSpec artifacts named above", "only write exploration.md")}`;
 
     case "propose":
+      if (ctx.change.depth === "quick") return quickSpecPrompt(ctx, h, dir);
       return `${h}${relatedBlock(ctx.related)}
 ## Your job: proposal
 ${
@@ -237,32 +295,32 @@ ${NO_CODE}${
         state.feedback
           ? `\n\n## The maintainer asked for changes to the proposal\nRevise the existing \`${dir}/proposal.md\` (it may include their own edits; keep them) so it addresses all of this:\n${state.feedback}`
           : ""
-      }`;
+      }${existingBlock(ctx, dir)}`;
 
     case "design":
-      return `${h}
+      return `${h}${notesBlock(ctx, phase)}
 ## Your job: delta specs and technical design
 Read \`${dir}/proposal.md\`, then study the code it touches.
 1. Write one delta spec per capability listed in the proposal at \`${dir}/specs/<capability>/spec.md\`
    (## ADDED / MODIFIED / REMOVED Requirements, each requirement with at least one "#### Scenario:" in WHEN/THEN form).
    Scenarios become the acceptance tests later, so make them concrete and testable.
 2. Write \`${dir}/design.md\`: approach, files and modules to change, interfaces, error handling, alternatives.
-If the proposal conflicts with the codebase, the design wins and you must say so in a decision. ${NO_CODE}`;
+If the proposal conflicts with the codebase, the design wins and you must say so in a decision. ${NO_CODE}${existingBlock(ctx, dir)}`;
 
     case "tasks":
-      return `${h}
+      return `${h}${notesBlock(ctx, phase)}
 ## Your job: task breakdown
 Read the proposal, delta specs and design. Write \`${dir}/tasks.md\` in OpenSpec format (numbered \`## N.\` groups of
 \`- [ ] N.M\` checkboxes). Every task needs concrete acceptance criteria an automated test can check, traced to the
-spec scenarios. Return the same tasks in the JSON (id = "N.M"). ${NO_CODE}${
+spec scenarios, as indented lines under it. Don't repeat the tasks in the JSON. ${NO_CODE}${
         state.feedback ? `\n\n## Fix this first\n${state.feedback}` : ""
-      }`;
+      }${existingBlock(ctx, dir)}`;
 
     case "tests":
-      return `${h}
+      return `${h}${ctx.docs ?? ""}${notesBlock(ctx, phase)}
 ${platformBlock()}
 ## Your job: acceptance tests (written BEFORE implementation)
-Read the delta specs and tasks.md, then write automated tests that encode every scenario and acceptance criterion,
+Write automated tests that encode every scenario of the delta specs and every acceptance criterion in tasks.md,
 using the project's existing test framework and layout. These test files will be LOCKED after this phase: the
 implementer cannot change them, so make them correct, specific and non-trivial. No placeholder asserts, no tests that
 pass without the feature. Do not implement the feature itself. Minimal scaffolding (an empty module or stub export) is
@@ -291,10 +349,10 @@ With a JUnit/TRX report each test is checked by name; without one, by running it
       }`;
 
     case "implement":
-      return `${h}
+      return `${h}${ctx.docs ?? ""}${notesBlock(ctx)}
 ${platformBlock()}
 ## Your job: implementation (iteration ${ctx.change.iteration})
-Implement the tasks in \`${dir}/tasks.md\` following the delta specs and \`${dir}/design.md\`.
+${state.startedOutside ? "Part of this change was implemented before: the ticked tasks (`- [x]`) in tasks.md are done. Check that code quickly, then continue with the unticked ones.\n" : ""}Implement the tasks in \`${dir}/tasks.md\` following the delta specs and the design, when it has them.
 
 Locked test files (any edit is reverted automatically and wastes the attempt):
 ${state.testFiles.map((f) => `- ${f}`).join("\n") || "- (none)"}
@@ -319,13 +377,48 @@ ${
 }`;
 
     case "review":
-      return `${h}
+      return `${h}${ctx.docs ?? ""}${notesBlock(ctx)}${ctx.diff ?? ""}
 ## Your job: review (read-only)
-Review the full change with \`git diff ${ctx.baseCommit}...HEAD\` against the change's proposal, delta specs, design and tasks.
+Review the full change (\`git diff ${ctx.baseCommit}...HEAD\`) against the change's proposal, delta specs, design and tasks.
+Open other files only where the diff alone doesn't settle a question.
 The locked acceptance tests already pass consistently. Check for:
 - spec scenarios or acceptance criteria that are not really satisfied, or satisfied only for the tested inputs;
 - tests that were weakened, skipped or special-cased in production code;
 - scope creep, dead code, security problems, broken conventions, missing error handling.
 Use \`request_changes\` only for blocking issues. Put nits under severity "minor". Do not modify any files.${gatesBlock(ctx.gates)}`;
   }
+}
+
+/** The spec run of a Quick change: every document the type needs, in one go. */
+function quickSpecPrompt(ctx: Ctx, h: string, dir: string): string {
+  const { state, change } = ctx;
+  const preset = presetOf(change.type);
+  const deltas = preset.deltaSpecs !== "none";
+  const design = !preset.skip.includes("design");
+  const docs = ["proposal", ...(deltas ? ["delta specs"] : []), "tasks"].join(", ");
+  return `${h}${relatedBlock(ctx.related)}
+## Your job: the whole spec, in one go
+This is a small change. Read only what you need to place it in the codebase, then write its documents following the
+OpenSpec instructions above:
+${[
+  `\`${dir}/proposal.md\`: Why, What Changes, Capabilities, Impact. At most one page.`,
+  ...(deltas
+    ? [
+        `\`${dir}/specs/<capability>/spec.md\`, one delta spec per capability listed in the proposal (## ADDED / MODIFIED / REMOVED Requirements, each requirement with at least one "#### Scenario:" in WHEN/THEN form). Scenarios become the acceptance tests later, so make them concrete and testable.`,
+      ]
+    : []),
+  ...(design ? [`\`${dir}/design.md\`, ONLY if there is a real technical decision to record. Most small changes have none: then don't write the file.`] : []),
+  `\`${dir}/tasks.md\`: at most 8 tasks in numbered \`## N.\` groups of \`- [ ] N.M\` checkboxes, with the acceptance criteria an automated test can check as indented lines under each.`,
+]
+  .map((l, i) => `${i + 1}. ${l}`)
+  .join("\n")}
+Resolve conflicts between the request, the existing specs and the current code in decisions.
+A human may review this before anything is built: keep it short and plain, and put \`summary\` in one or two sentences.
+Don't repeat the documents in the JSON. ${NO_CODE}${
+    state.feedback
+      ? state.feedbackFrom === "validation"
+        ? `\n\n## Fix this first\n${state.feedback}`
+        : `\n\n## The maintainer asked for changes to the spec\nRevise the existing documents together (${docs}), so they address all of this and still agree with each other. They may include the maintainer's own edits; keep them:\n${state.feedback}`
+      : ""
+  }${existingBlock(ctx, dir)}`;
 }

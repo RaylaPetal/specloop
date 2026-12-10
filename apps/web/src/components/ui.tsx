@@ -78,6 +78,14 @@ export function Empty({ title, children }: { title: string; children?: ReactNode
 
 export const money = (n: number) => (n < 0.01 && n > 0 ? "<$0.01" : `$${n.toFixed(2)}`);
 export const tokens = (n: number) => (n >= 1_000_000 ? `${(n / 1_000_000).toFixed(1)}M` : n >= 1000 ? `${Math.round(n / 1000)}k` : String(n));
+/** Input and output tokens, with fresh and cached input apart when that was recorded: "228k new · 8.4M cached · 12k out". */
+export function tokenText(u: { tokensIn: number; tokensCached: number | null; tokensOut: number }) {
+  const input = u.tokensCached === null ? `${tokens(u.tokensIn)} in` : `${tokens(u.tokensIn - u.tokensCached)} new · ${tokens(u.tokensCached)} cached`;
+  return `${input} · ${tokens(u.tokensOut)} out`;
+}
+/** What the figures mean, for a tooltip. */
+export const tokenHint = (u: { tokensCached: number | null }) =>
+  u.tokensCached === null ? "Input and output tokens (some runs didn't record how much came from the cache)" : "New input, input read from the cache (about a tenth of the price), and output tokens";
 export function ago(ts: number) {
   const s = Math.round((Date.now() - ts) / 1000);
   if (s < 60) return "just now";

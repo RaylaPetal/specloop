@@ -1,11 +1,16 @@
-import { useState } from "react";
+import { useState, type ReactNode } from "react";
 import { useQuery } from "@tanstack/react-query";
-import { AGENT_PHASES, EFFORTS, PHASE_LABEL, type AgentAvailability, type AgentConfig, type AgentModels, type PipelineConfig } from "@specloop/shared";
+import { AGENT_PHASES, EFFORTS, PHASE_LABEL, type AgentAvailability, type AgentConfig, type AgentModels, type ModelCatalog, type PipelineConfig } from "@specloop/shared";
 import { api } from "../api";
 import { AGENT_LABEL } from "./status";
 import { Input, Select, cn } from "./ui";
 
 const CUSTOM = "__custom__";
+
+/** `into` with the agents of `from`: what the Agents page saves, so it leaves the loop settings alone. */
+export const withAgents = (into: PipelineConfig, from: PipelineConfig): PipelineConfig => ({ phases: from.phases, loop: { ...into.loop, escalation: from.loop.escalation } });
+/** `into` with the loop settings of `from`: what Settings saves, so it leaves the agents alone. */
+export const withLoop = (into: PipelineConfig, from: PipelineConfig): PipelineConfig => ({ phases: into.phases, loop: { ...from.loop, escalation: into.loop.escalation } });
 
 /**
  * Model choice for one step: the agent's default, the models this account can use (listed by the agent's own
@@ -53,7 +58,7 @@ function ModelPicker({ cfg, catalog, onChange, label }: { cfg: AgentConfig; cata
   );
 }
 
-const PHASE_HELP: Record<string, string> = {
+export const PHASE_HELP: Record<string, string> = {
   explore: "Features started with Explore, and spikes: investigates and suggests approaches, then waits for you",
   propose: "Writes the OpenSpec proposal",
   design: "Writes delta specs and design against the real code",
@@ -63,7 +68,8 @@ const PHASE_HELP: Record<string, string> = {
   review: "Read-only review of the full diff",
 };
 
-function AgentRow({ label, help, cfg, onChange, agents, catalog }: { label: string; help: string; cfg: AgentConfig; onChange: (c: AgentConfig) => void; agents: AgentAvailability[]; catalog?: AgentModels }) {
+/** One step's agent, model, effort and budget: a row of AgentTable. */
+export function AgentRow({ label, help, cfg, onChange, agents, catalog }: { label: string; help: string; cfg: AgentConfig; onChange: (c: AgentConfig) => void; agents: AgentAvailability[]; catalog?: AgentModels }) {
   const supported = catalog?.models.find((m) => m.value === cfg.model)?.efforts ?? [];
   return (
     <tr className="border-b border-rule/70 last:border-0">
@@ -137,88 +143,112 @@ const PRESETS: Preset[] = [
   },
 ];
 
-export function PipelineEditor({ value, onChange, agents }: { value: PipelineConfig; onChange: (p: PipelineConfig) => void; agents: AgentAvailability[] }) {
-  const setPhase = (p: (typeof AGENT_PHASES)[number], c: AgentConfig) => onChange({ ...value, phases: { ...value.phases, [p]: c } });
-  const loop = value.loop;
-  const setLoop = (patch: Partial<PipelineConfig["loop"]>) => onChange({ ...value, loop: { ...loop, ...patch } });
-  const { data: catalog } = useQuery({ queryKey: ["models"], queryFn: api.models, staleTime: 10 * 60_000 });
-  const esc = loop.escalation;
-  const escEfforts = esc ? (catalog?.[esc.agent].models.find((m) => m.value === esc.model)?.efforts ?? []) : [];
-
+export function CostProfile({ value, onChange }: { value: PipelineConfig; onChange: (p: PipelineConfig) => void }) {
   const applyPreset = (preset: Preset) => {
     const phases = { ...value.phases };
     for (const p of AGENT_PHASES) if (phases[p].agent === "claude") phases[p] = { ...phases[p], ...preset.claude(p) };
     onChange({ ...value, phases });
   };
   const active = PRESETS.find((pr) => AGENT_PHASES.every((p) => value.phases[p].agent !== "claude" || (value.phases[p].model === pr.claude(p).model && value.phases[p].effort === pr.claude(p).effort)));
+  return (
+    <div className="flex flex-wrap items-center gap-2">
+      <span className="mr-1 text-sm font-medium">Cost profile</span>
+      {PRESETS.map((pr) => (
+        <button
+          key={pr.id}
+          type="button"
+          onClick={() => applyPreset(pr)}
+          title={pr.hint}
+          className={cn("rounded-full border px-3 py-1 text-sm", active?.id === pr.id ? "border-draft bg-draft-soft font-medium text-draft" : "border-rule-strong text-ink-soft hover:border-ink-soft hover:text-ink")}
+        >
+          {pr.label}
+        </button>
+      ))}
+      <span className="text-xs text-ink-faint">{active ? active.hint : "Custom"}. Sets the Claude steps; tune each step below.</span>
+    </div>
+  );
+}
 
+/** Columns of AgentRow and EscalationRow. */
+export function AgentTable({ children }: { children: ReactNode }) {
+  return (
+    <div className="overflow-x-auto">
+      <table className="w-full min-w-[720px] text-sm">
+        <thead>
+          <tr className="border-b border-rule text-left text-xs text-ink-faint">
+            <th className="pb-2 font-medium">Step</th>
+            <th className="w-40 pb-2 font-medium">Agent</th>
+            <th className="w-56 pb-2 font-medium">Model</th>
+            <th className="w-32 pb-2 font-medium">Effort</th>
+            <th className="w-24 pb-2 font-medium">Budget $</th>
+          </tr>
+        </thead>
+        <tbody>{children}</tbody>
+      </table>
+    </div>
+  );
+}
+
+/** Who takes over implementation when it is stuck. */
+export function EscalationRow({ value, onChange, agents, catalog }: { value: PipelineConfig; onChange: (p: PipelineConfig) => void; agents: AgentAvailability[]; catalog?: ModelCatalog }) {
+  const { loop } = value;
+  const setLoop = (patch: Partial<PipelineConfig["loop"]>) => onChange({ ...value, loop: { ...loop, ...patch } });
+  const esc = loop.escalation;
+  const escEfforts = esc ? (catalog?.[esc.agent].models.find((m) => m.value === esc.model)?.efforts ?? []) : [];
+  return (
+    <tr>
+      <td className="py-2.5 pr-4 align-top">
+        <label className="flex items-center gap-2 font-medium">
+          <input type="checkbox" className="accent-draft" checked={!!loop.escalation} onChange={(e) => setLoop({ escalation: e.target.checked ? { ...value.phases.implement, effort: "xhigh" } : null })} />
+          When stuck, escalate to
+        </label>
+        <div className="text-xs text-ink-faint">Takes over implementation after the same failure repeats</div>
+      </td>
+      {loop.escalation ? (
+        <>
+          <td className="py-2.5 pr-2 align-top">
+            <Select value={loop.escalation.agent} onChange={(e) => setLoop({ escalation: { ...loop.escalation!, agent: e.target.value as AgentConfig["agent"], model: "" } })} aria-label="Escalation agent">
+              {agents.map((a) => <option key={a.agent} value={a.agent}>{AGENT_LABEL[a.agent]}</option>)}
+            </Select>
+          </td>
+          <td className="py-2.5 pr-2 align-top">
+            <ModelPicker key={loop.escalation.agent} cfg={loop.escalation} catalog={catalog?.[loop.escalation.agent]} label="Escalation" onChange={(model) => setLoop({ escalation: { ...loop.escalation!, model } })} />
+          </td>
+          <td className="py-2.5 pr-2 align-top">
+            <Select value={loop.escalation.effort} onChange={(e) => setLoop({ escalation: { ...loop.escalation!, effort: e.target.value as AgentConfig["effort"] } })} aria-label="Escalation effort">
+              {EFFORTS.map((e) => {
+                const off = escEfforts.length > 0 && !escEfforts.includes(e);
+                return <option key={e} value={e} disabled={off}>{e}{off ? " (not on this model)" : ""}</option>;
+              })}
+            </Select>
+          </td>
+          <td />
+        </>
+      ) : (
+        <td colSpan={4} className="py-2.5 text-xs text-ink-faint align-top">Off: a repeated failure hands the change to you.</td>
+      )}
+    </tr>
+  );
+}
+
+/** Who works on each step (`loop` leaves that out: the Agents page sets it), how the fix loop runs, and where it stops. */
+export function PipelineEditor({ value, onChange, agents, show = "all" }: { value: PipelineConfig; onChange: (p: PipelineConfig) => void; agents: AgentAvailability[]; show?: "all" | "loop" }) {
+  const loop = value.loop;
+  const setLoop = (patch: Partial<PipelineConfig["loop"]>) => onChange({ ...value, loop: { ...loop, ...patch } });
+  const { data: catalog } = useQuery({ queryKey: ["models"], queryFn: api.models, staleTime: 10 * 60_000 });
   return (
     <div className="space-y-6">
-      <div className="flex flex-wrap items-center gap-2">
-        <span className="mr-1 text-sm font-medium">Cost profile</span>
-        {PRESETS.map((pr) => (
-          <button
-            key={pr.id}
-            type="button"
-            onClick={() => applyPreset(pr)}
-            title={pr.hint}
-            className={cn("rounded-full border px-3 py-1 text-sm", active?.id === pr.id ? "border-draft bg-draft-soft font-medium text-draft" : "border-rule-strong text-ink-soft hover:border-ink-soft hover:text-ink")}
-          >
-            {pr.label}
-          </button>
-        ))}
-        <span className="text-xs text-ink-faint">{active ? active.hint : "Custom"}. Sets the Claude steps; tune each step below.</span>
-      </div>
-      <div className="overflow-x-auto">
-        <table className="w-full min-w-[720px] text-sm">
-          <thead>
-            <tr className="border-b border-rule text-left text-xs text-ink-faint">
-              <th className="pb-2 font-medium">Step</th>
-              <th className="w-40 pb-2 font-medium">Agent</th>
-              <th className="w-56 pb-2 font-medium">Model</th>
-              <th className="w-32 pb-2 font-medium">Effort</th>
-              <th className="w-24 pb-2 font-medium">Budget $</th>
-            </tr>
-          </thead>
-          <tbody>
+      {show === "all" && (
+        <>
+          <CostProfile value={value} onChange={onChange} />
+          <AgentTable>
             {AGENT_PHASES.map((p) => (
-              <AgentRow key={p} label={PHASE_LABEL[p]} help={PHASE_HELP[p]} cfg={value.phases[p]} onChange={(c) => setPhase(p, c)} agents={agents} catalog={catalog?.[value.phases[p].agent]} />
+              <AgentRow key={p} label={PHASE_LABEL[p]} help={PHASE_HELP[p]} cfg={value.phases[p]} onChange={(c) => onChange({ ...value, phases: { ...value.phases, [p]: c } })} agents={agents} catalog={catalog?.[value.phases[p].agent]} />
             ))}
-            <tr>
-              <td className="py-2.5 pr-4 align-top">
-                <label className="flex items-center gap-2 font-medium">
-                  <input type="checkbox" className="accent-draft" checked={!!loop.escalation} onChange={(e) => setLoop({ escalation: e.target.checked ? { ...value.phases.implement, effort: "xhigh" } : null })} />
-                  When stuck, escalate to
-                </label>
-                <div className="text-xs text-ink-faint">Takes over implementation after the same failure repeats</div>
-              </td>
-              {loop.escalation ? (
-                <>
-                  <td className="py-2.5 pr-2 align-top">
-                    <Select value={loop.escalation.agent} onChange={(e) => setLoop({ escalation: { ...loop.escalation!, agent: e.target.value as AgentConfig["agent"], model: "" } })} aria-label="Escalation agent">
-                      {agents.map((a) => <option key={a.agent} value={a.agent}>{AGENT_LABEL[a.agent]}</option>)}
-                    </Select>
-                  </td>
-                  <td className="py-2.5 pr-2 align-top">
-                    <ModelPicker key={loop.escalation.agent} cfg={loop.escalation} catalog={catalog?.[loop.escalation.agent]} label="Escalation" onChange={(model) => setLoop({ escalation: { ...loop.escalation!, model } })} />
-                  </td>
-                  <td className="py-2.5 pr-2 align-top">
-                    <Select value={loop.escalation.effort} onChange={(e) => setLoop({ escalation: { ...loop.escalation!, effort: e.target.value as AgentConfig["effort"] } })} aria-label="Escalation effort">
-                      {EFFORTS.map((e) => {
-                        const off = escEfforts.length > 0 && !escEfforts.includes(e);
-                        return <option key={e} value={e} disabled={off}>{e}{off ? " (not on this model)" : ""}</option>;
-                      })}
-                    </Select>
-                  </td>
-                  <td />
-                </>
-              ) : (
-                <td colSpan={4} className="py-2.5 text-xs text-ink-faint align-top">Off: a repeated failure hands the change to you.</td>
-              )}
-            </tr>
-          </tbody>
-        </table>
-      </div>
+            <EscalationRow value={value} onChange={onChange} agents={agents} catalog={catalog} />
+          </AgentTable>
+        </>
+      )}
 
       <div className="grid gap-x-4 gap-y-3 sm:grid-cols-3">
         <NumberField label="Fix rounds" value={loop.maxIterations} min={1} max={20} onChange={(n) => setLoop({ maxIterations: n })} hint="Implement → verify → review rounds before it asks you" />

@@ -20,6 +20,54 @@ export const PHASE_LABEL: Record<Phase, string> = {
   review: "Review",
 };
 
+// ---------- Agents ----------
+
+/** The agents that work on changes. Each does one or more steps, and has its own instructions and skills. */
+export const AGENT_ROLES = ["spec", "tests", "implement", "review"] as const;
+export type AgentRole = (typeof AGENT_ROLES)[number];
+
+export const AGENT_ROLE_INFO: Record<AgentRole, { label: string; hint: string; phases: readonly AgentPhase[] }> = {
+  spec: { label: "Spec writer", hint: "Explores, and writes the proposal, specs, design and tasks", phases: ["explore", "propose", "design", "tasks"] },
+  tests: { label: "Tester", hint: "Writes the acceptance tests, which then get locked", phases: ["tests"] },
+  implement: { label: "Implementer", hint: "Writes code until the locked tests pass", phases: ["implement"] },
+  review: { label: "Reviewer", hint: "Reads the whole diff and approves it or sends it back", phases: ["review"] },
+};
+export const roleOf = (phase: AgentPhase): AgentRole => AGENT_ROLES.find((r) => AGENT_ROLE_INFO[r].phases.includes(phase))!;
+
+/** Most characters of standing instructions, for all projects and again per project. They are sent on every turn. */
+export const INSTRUCTIONS_MAX = 8000;
+
+export const AgentProfileSchema = z.object({
+  instructions: z.string().max(INSTRUCTIONS_MAX, `Instructions can have at most ${INSTRUCTIONS_MAX.toLocaleString("en-US")} characters`).default(""),
+  /** Ids of the maintainer's own skills given to the agent. */
+  skills: z.array(z.string()).default([]),
+  /** Ids of the repository's skills turned off for the agent (projects only: they are on by default). */
+  skillsOff: z.array(z.string()).default([]),
+});
+export type AgentProfile = z.infer<typeof AgentProfileSchema>;
+export const AgentProfilesSchema = z.object({ spec: AgentProfileSchema, tests: AgentProfileSchema, implement: AgentProfileSchema, review: AgentProfileSchema });
+export type AgentProfiles = z.infer<typeof AgentProfilesSchema>;
+export const EMPTY_PROFILE: AgentProfile = { instructions: "", skills: [], skillsOff: [] };
+
+export interface SkillInfo {
+  /** `repo:<name>` or `user:<name>`. */
+  id: string;
+  name: string;
+  description: string;
+  source: "repo" | "user";
+  /** Its SKILL.md: relative to the repository, or absolute for the maintainer's own. */
+  path: string;
+  /** Given to an agent, but not found any more. */
+  missing?: boolean;
+}
+
+/** What the Agents page shows. `project` is null for "All projects". */
+export interface AgentProfilesView {
+  global: AgentProfiles;
+  project: AgentProfiles | null;
+  skills: SkillInfo[];
+}
+
 export const AGENT_KINDS = ["claude", "codex", "fake"] as const;
 export type AgentKind = (typeof AGENT_KINDS)[number];
 
@@ -154,28 +202,76 @@ export const CHANGE_TYPE_PRESETS: Record<ChangeType, ChangeTypePreset> = {
 /** The type's preset; an unknown stored value reads as a Feature. */
 export const presetOf = (type: ChangeType | undefined): ChangeTypePreset => CHANGE_TYPE_PRESETS[type ?? "feature"] ?? CHANGE_TYPE_PRESETS.feature;
 
+// ---------- Depth: Quick and Full ----------
+
+/** How much process a change gets. Quick writes the whole spec in one run and caps effort; Full is the whole pipeline. */
+export const DEPTHS = ["quick", "full"] as const;
+export type Depth = (typeof DEPTHS)[number];
+
+export const DEPTH_PRESETS: Record<Depth, { label: string; hint: string }> = {
+  quick: { label: "Quick", hint: "The whole spec in one go, one stop for you, lighter settings. Tests are still locked and verified" },
+  full: { label: "Full", hint: "Proposal, specs, design and tasks as separate steps. For big or risky changes" },
+};
+
+/** The depth a change gets: a spike only explores, so it is always Full. */
+export const depthFor = (type: ChangeType, asked: Depth): Depth => (type === "spike" ? "full" : asked);
+
+/** What step listing needs to know about a change; one without a depth is Full. */
+export type StepsOf = Pick<Change, "type" | "explore"> & { depth?: Depth };
+
+/** Steps a Quick change's spec run does in one go, or that it leaves out. */
+const QUICK_SKIPS: Phase[] = ["explore", "design", "tasks"];
+
+/** Lower of two efforts. */
+const capEffort = (e: Effort, cap: Effort): Effort => (EFFORTS.indexOf(e) > EFFORTS.indexOf(cap) ? cap : e);
+
+/** The settings a Quick change runs with: effort capped (Review at low, the rest at medium) and at most 2 passing runs. */
+export function quickPipeline(p: PipelineConfig): PipelineConfig {
+  const phases = Object.fromEntries(
+    Object.entries(p.phases).map(([k, v]) => [k, { ...v, effort: capEffort(v.effort, k === "review" ? "low" : "medium") }]),
+  ) as PipelineConfig["phases"];
+  return { ...p, phases, loop: { ...p.loop, consistencyRuns: Math.min(p.loop.consistencyRuns, 2) } };
+}
+
+/** A step's name on a change: a Quick change's proposal step writes the whole spec. */
+export const phaseLabel = (c: { depth?: Depth }, phase: Phase): string => (c.depth === "quick" && phase === "propose" ? "Spec" : PHASE_LABEL[phase]);
+
+/** Whether the change stops after its proposal step. Quick writes the whole spec there, so either checkpoint asks for it. */
+export const stopsAtProposal = (c: Pick<Change, "depth" | "pipeline">) => c.pipeline.loop.proposalGate || (c.depth === "quick" && c.pipeline.loop.approvalGate);
+
+/** How many of the change's steps are behind it. */
+export function stepsDone(c: Pick<Change, "type" | "explore" | "depth" | "phase" | "status">): { done: number; total: number } {
+  const phases = changePhases(c);
+  return { done: c.status === "done" ? phases.length : Math.max(0, phases.indexOf(c.phase)), total: phases.length };
+}
+
+/** The change is being planned on the base branch: it has no branch of its own yet. */
+export const isPlanning = (c: Pick<Change, "specsOnBase" | "branch">) => c.specsOnBase && !c.branch;
+
 /** Whether a change explores: always or never for most types, the maintainer's choice for a Feature. */
-export function exploreFor(type: ChangeType, asked: boolean): boolean {
+export function exploreFor(type: ChangeType, asked: boolean, depth: Depth = "full"): boolean {
+  if (depthFor(type, depth) === "quick") return false;
   const e = presetOf(type).explore;
   return e === "always" ? true : e === "never" ? false : asked;
 }
 
 /** The steps a change goes through, in pipeline order: its type's steps, with `explore` only when it explores. */
-export function changePhases(c: Pick<Change, "type" | "explore">): Phase[] {
+export function changePhases(c: StepsOf): Phase[] {
   const p = presetOf(c.type);
   const explores = p.explore === "always" || (p.explore === "option" && c.explore);
-  return PIPELINE.filter((ph) => !p.skip.includes(ph) && (ph !== "explore" || explores));
+  const quick = depthFor(c.type, c.depth ?? "full") === "quick";
+  return PIPELINE.filter((ph) => !p.skip.includes(ph) && (ph !== "explore" || explores) && !(quick && QUICK_SKIPS.includes(ph)));
 }
 
 /** The step after `phase` that this change runs, or null when `phase` is its last. */
-export function nextPhase(c: Pick<Change, "type" | "explore">, phase: Phase): Phase | null {
+export function nextPhase(c: StepsOf, phase: Phase): Phase | null {
   const after = PIPELINE.slice(PIPELINE.indexOf(phase) + 1);
   const runs = changePhases(c);
   return after.find((p) => runs.includes(p)) ?? null;
 }
 
-/** Steps the change's type skips (a Feature that doesn't explore lists nothing). */
-export const skippedPhases = (c: Pick<Change, "type">): Phase[] => [...presetOf(c.type).skip];
+/** Steps the change's type skips (a Feature that doesn't explore lists nothing; nor does Quick, which merges steps). */
+export const skippedPhases = (c: Pick<Change, "type"> & { depth?: Depth }): Phase[] => (c.depth === "quick" ? [] : [...presetOf(c.type).skip]);
 
 /** Why the change can't be pushed, applied, shipped, archived, synced or followed up on, or "" when it can. */
 export const deliveryRefusal = (c: Pick<Change, "type">): string =>
@@ -355,7 +451,34 @@ export interface Project {
   setup: ProjectSetup | null;
   /** Comment on a change's linked GitHub issue when it starts and when its pull request opens. */
   issueComments: boolean;
+  /**
+   * New changes are planned on the base branch: their OpenSpec documents are committed there (locally, never pushed)
+   * and the change's own branch starts with the implementation.
+   */
+  specsOnBase: boolean;
   createdAt: number;
+  /** Instructions and skills of the agents in this project, on top of the global ones (Agents page). */
+  agentProfiles: AgentProfiles | null;
+}
+
+/** An OpenSpec change found in a project's repository that no Specloop change owns. */
+export interface RepoChange {
+  projectId: string;
+  slug: string;
+  /** Documents it has; `specs` counts its delta specs. */
+  docs: { exploration: boolean; proposal: boolean; specs: number; design: boolean; tasks: boolean };
+  tasksDone: number;
+  tasksTotal: number;
+  /** When one of its documents last changed. */
+  editedAt: number;
+  /** `ignored`: the repository git-ignores openspec/. */
+  committed: "yes" | "no" | "ignored";
+}
+
+export interface RepoChanges {
+  changes: RepoChange[];
+  /** Projects whose repository couldn't be read. */
+  errors: { projectId: string; message: string }[];
 }
 
 // ---------- Project setup & tools ----------
@@ -423,7 +546,10 @@ export interface Change {
   baseCommit: string;
   lockCommit: string;
   costUsd: number;
+  /** All input tokens: fresh, written to the cache and read from it. */
   tokensIn: number;
+  /** Input tokens read from the cache; null when a run from before this was recorded is included. */
+  tokensCached: number | null;
   tokensOut: number;
   error: string;
   /** URL of the pull request opened for this change's branch, if any. */
@@ -435,6 +561,11 @@ export interface Change {
    * the maintainer's checkout instead of being committed, and archiving happens there.
    */
   specsLocal: boolean;
+  /**
+   * The change's documents are committed to the project's base branch, and its branch is made when Acceptance tests
+   * start: until then `branch` is empty.
+   */
+  specsOnBase: boolean;
   /** Archived OpenSpec folder (`<date>-<slug>` under openspec/changes/archive), once the change's spec is archived. */
   specArchive: string;
   /** State of the change's pull request, as last seen on GitHub. */
@@ -462,6 +593,8 @@ export interface Change {
   explore: boolean;
   /** What kind of work it is; sets the steps it runs (see CHANGE_TYPE_PRESETS). */
   type: ChangeType;
+  /** Quick (whole spec in one run, lighter settings) or Full. */
+  depth: Depth;
   /** The open human checkpoint the change waits at, if any (see gateOf). */
   checkpoint: Checkpoint | null;
   pipeline: PipelineConfig;
@@ -482,6 +615,8 @@ export interface PhaseRun {
   commit: string;
   costUsd: number;
   tokensIn: number;
+  /** Input tokens read from the cache; null when not recorded (older runs). */
+  tokensCached: number | null;
   tokensOut: number;
   output: unknown;
   error: string;
@@ -628,6 +763,8 @@ export interface ChangeDetail {
   behind: { count: number; conflicts: string[] } | null;
   /** The branch has commits its pull request doesn't (after a rerun or a sync): Push updates sends them. */
   unpushed: boolean;
+  /** Local base branch commits with only OpenSpec changes that its remote lacks: a pull request would carry them. */
+  baseSpecCommits: number;
   /** The change this one follows up on, and the changes that follow up on this one. */
   parent: ChangeLink | null;
   followUps: ChangeLink[];
@@ -637,6 +774,10 @@ export interface ChangeDetail {
   gateBaseline: { lint?: boolean; typecheck?: boolean };
   /** The change's checkpoints, open and closed, oldest first. */
   checkpoints: Checkpoint[];
+  /** What its agent is doing now (only while it runs). */
+  lastStep: LastStep | null;
+  /** Counted from its tasks document; null before it has tasks. */
+  taskProgress: TaskProgress | null;
   /** Locked tests the implement agent disputed and that still failed, waiting for the maintainer's decision. */
   disputes: TestDispute[];
 }
@@ -699,6 +840,8 @@ export interface Insights {
     cancelled: number;
     costUsd: number;
     tokensIn: number;
+    /** Of those, read from the cache; null when a run in the period didn't record it. */
+    tokensCached: number | null;
     tokensOut: number;
     medianCostUsd: number | null;
     medianDurationMs: number | null;
@@ -746,11 +889,19 @@ export interface Insights {
 
 export type ChangeLink = Pick<Change, "id" | "title" | "status" | "delivery" | "branch">;
 
-/** The latest thing a running change's agent did, for the board. */
+/** What a running change's agent is doing, or did last. */
 export interface LastStep {
   kind: "tool" | "command" | "file";
   title: string;
   at: number;
+  /** The stored event it comes from; null while only its start is known. */
+  eventId: number | null;
+}
+
+/** Ticked and all tasks of a change. */
+export interface TaskProgress {
+  done: number;
+  total: number;
 }
 
 /** One OpenSpec capability of a project: `openspec/specs/<path>/spec.md`. */
@@ -859,40 +1010,53 @@ export const ExploreOutput = z.object({
   decisions: z.array(DecisionOut),
 });
 
-export const ProposeOutput = z.object({
-  summary: z.string(),
-  affectedAreas: z.array(z.string()),
+const HANDOFF = "Notes for the agents of the later steps, under 3000 characters: files and symbols that matter, helpers to reuse, how to build and test. Empty if there is nothing useful";
+/** Longest notes one step hands to the next. */
+export const HANDOFF_MAX = 3000;
+
+/**
+ * What every step that writes spec documents returns. One shape for all of them: a different schema per step would
+ * change the start of the prompt and throw away the cache when a session continues.
+ */
+export const SpecOutput = z.object({
+  summary: z.string().describe("One or two sentences on what you wrote"),
+  affectedAreas: z.array(z.string()).describe("Files or modules the change touches; empty if you already reported them"),
   risks: z.array(z.string()),
+  handoff: z.string().describe(HANDOFF),
   decisions: z.array(DecisionOut),
 });
 
-export const DesignOutput = z.object({
-  summary: z.string(),
-  decisions: z.array(DecisionOut),
-});
+/** A task read from tasks.md. */
+export interface SpecTask {
+  id: string;
+  title: string;
+  acceptanceCriteria: string[];
+  done: boolean;
+}
 
-export const TasksOutput = z.object({
-  tasks: z.array(
-    z.object({
-      id: z.string(),
-      title: z.string(),
-      acceptanceCriteria: z.array(z.string()),
-    }),
-  ),
-  decisions: z.array(DecisionOut),
-});
+/** Tasks of a tasks.md: `- [ ] 1.1 Title`, with the lines indented under it as its criteria. */
+export function parseTasks(md: string): SpecTask[] {
+  const out: SpecTask[] = [];
+  for (const line of md.split(/\r?\n/)) {
+    const m = line.match(/^[-*]\s+\[([^\]]*)\]\s+(?:(\d+(?:\.\d+)*)\.?\s+)?(.+?)\s*$/);
+    if (m) out.push({ id: m[2] ?? String(out.length + 1), title: m[3], acceptanceCriteria: [], done: m[1].trim().toLowerCase() === "x" });
+    else if (/^#/.test(line)) continue;
+    else if (out.length && /^\s+\S/.test(line)) out[out.length - 1].acceptanceCriteria.push(line.trim().replace(/^[-*]\s+/, ""));
+  }
+  return out;
+}
 
 export const TestsOutput = z.object({
   testFiles: z.array(z.string()).describe("Repo-relative paths of every test file you created or changed"),
   testCommand: z.string().describe("Shell command that runs the full test suite from the repo root"),
   junitPath: z.string().describe("Repo-relative JUnit XML report path the command writes, or empty string"),
-  coverage: z.array(z.object({ criterion: z.string(), tests: z.array(z.string()) })),
   tests: z
     .array(TestLabelSchema)
     .describe("One label per test you wrote: its file, its name exactly as the test runner reports it, what it covers and whether it is new or kept behaviour"),
   fileCommand: z
     .string()
     .describe("Shell command that runs only the given test files, with {files} standing for their space-separated repo-relative paths, writing the same report as testCommand; empty string if the stack cannot run single files"),
+  handoff: z.string().describe(HANDOFF),
   decisions: z.array(DecisionOut),
 });
 
@@ -933,16 +1097,19 @@ export const ReviewOutput = z.object({
 
 export const PHASE_OUTPUT = {
   explore: ExploreOutput,
-  propose: ProposeOutput,
-  design: DesignOutput,
-  tasks: TasksOutput,
+  propose: SpecOutput,
+  design: SpecOutput,
+  tasks: SpecOutput,
   tests: TestsOutput,
   implement: ImplementOutput,
   review: ReviewOutput,
 } as const;
 
 export type PhaseOutput<P extends AgentPhase> = z.infer<(typeof PHASE_OUTPUT)[P]>;
+/** A stored spec run's output: the step that wrote tasks.md also carries the tasks read from it. */
+export type SpecRunOutput = PhaseOutput<"propose"> & { tasks?: SpecTask[] };
 
 export type StreamMessage =
   | { type: "event"; event: AgentEvent }
-  | { type: "change"; change: Change };
+  | { type: "change"; change: Change }
+  | { type: "step"; changeId: string; step: LastStep | null };

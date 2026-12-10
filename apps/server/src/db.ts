@@ -1,10 +1,11 @@
 import Database from "better-sqlite3";
+import type { Usage } from "./agents/types.js";
 import { drizzle } from "drizzle-orm/better-sqlite3";
 import { sqliteTable, text, integer, real } from "drizzle-orm/sqlite-core";
 import { mkdirSync } from "node:fs";
 import { join } from "node:path";
 import { nanoid } from "nanoid";
-import { nextPhase, type ChangeType, type CheckpointAnswer, type CheckpointKind, type CostEstimate, type GateId, type GateMode, type Phase, type PipelineConfig, type PrState, type ProjectSetup, type TestCaseResult, type TestDispute, type TestLabel } from "@specloop/shared";
+import { nextPhase, type AgentProfiles, type ChangeType, type CheckpointAnswer, type CheckpointKind, type AgentPhase, type CostEstimate, type Depth, type GateId, type GateMode, type Phase, type PipelineConfig, type PrState, type ProjectSetup, type TestCaseResult, type TestDispute, type TestLabel } from "@specloop/shared";
 import { DATA_DIR } from "./paths.js";
 
 export const projects = sqliteTable("projects", {
@@ -24,6 +25,9 @@ export const projects = sqliteTable("projects", {
   setup: text("setup", { mode: "json" }).$type<ProjectSetup | null>(),
   /** Comment on a change's linked GitHub issue when it starts and when its PR opens. */
   issueComments: integer("issue_comments", { mode: "boolean" }).notNull().default(false),
+  /** Commit new changes' OpenSpec documents to the local base branch, and branch only for the implementation. */
+  specsOnBase: integer("specs_on_base", { mode: "boolean" }).notNull().default(true),
+  agentProfiles: text("agent_profiles", { mode: "json" }).$type<AgentProfiles | null>(),
   createdAt: integer("created_at").notNull(),
 });
 
@@ -42,13 +46,16 @@ export const changes = sqliteTable("changes", {
   lockCommit: text("lock_commit").notNull().default(""),
   costUsd: real("cost_usd").notNull().default(0),
   tokensIn: integer("tokens_in").notNull().default(0),
+  tokensCached: integer("tokens_cached"),
   tokensOut: integer("tokens_out").notNull().default(0),
   error: text("error").notNull().default(""),
   prUrl: text("pr_url").notNull().default(""),
   explore: integer("explore", { mode: "boolean" }).notNull().default(false),
   type: text("type").$type<ChangeType>().notNull().default("feature"),
+  depth: text("depth").$type<Depth>().notNull().default("full"),
   appliedCommit: text("applied_commit").notNull().default(""),
   specsLocal: integer("specs_local", { mode: "boolean" }).notNull().default(false),
+  specsOnBase: integer("specs_on_base", { mode: "boolean" }).notNull().default(false),
   specArchive: text("spec_archive").notNull().default(""),
   prState: text("pr_state").$type<PrState>().notNull().default(""),
   appliedBase: text("applied_base").notNull().default(""),
@@ -109,6 +116,31 @@ export interface EngineState {
    * test outputs. Left out of the change's commits unless the base branch tracks them.
    */
   generated: string[];
+  /** Who wrote `feedback` for a spec step: the maintainer, or OpenSpec's validation. */
+  feedbackFrom: "maintainer" | "validation";
+  /** A Quick change's settings without Quick's caps, for a rerun as Full; null when its agents were chosen by hand. */
+  fullPipeline: PipelineConfig | null;
+  /** Notes each step left for the later ones. */
+  handoff: Partial<Record<AgentPhase, string>>;
+  /** Usage charged so far to the agent session that the next spec step may continue, to subtract from its running total. */
+  session: ({ id: string } & Usage) | null;
+  /** Hash of the system prompt that session started with: with other instructions a new one starts. */
+  sessionKey: string;
+  /** The change's document folder (its git tree) as last published to the base branch; "" before that. */
+  specTree: string;
+  /** Commit message of documents that couldn't be published yet because the base branch was busy; "" when none wait. */
+  specPending: string;
+  /** Planned on the branch of the unshipped change it follows up on, not on the base branch. */
+  onParent: boolean;
+  /** Remove the published documents once the cancelled run has stopped. */
+  removeSpec: boolean;
+  /** Shipping left no active copy of the documents on the base branch. */
+  baseTidied: boolean;
+  /** Taken over from the repository: choose the first step from the documents it has. `seedFrom` is copied in first. */
+  takeover: boolean;
+  seedFrom: string;
+  /** Taken over with tasks already ticked, so code for them may exist. */
+  startedOutside: boolean;
 }
 
 export const emptyState = (): EngineState => ({
@@ -136,6 +168,19 @@ export const emptyState = (): EngineState => ({
   disputes: [],
   keptTests: [],
   generated: [],
+  feedbackFrom: "maintainer",
+  fullPipeline: null,
+  handoff: {},
+  session: null,
+  sessionKey: "",
+  specTree: "",
+  specPending: "",
+  onParent: false,
+  removeSpec: false,
+  baseTidied: false,
+  takeover: false,
+  seedFrom: "",
+  startedOutside: false,
 });
 
 export const phaseRuns = sqliteTable("phase_runs", {
@@ -151,6 +196,7 @@ export const phaseRuns = sqliteTable("phase_runs", {
   commit: text("commit_sha").notNull().default(""),
   costUsd: real("cost_usd").notNull().default(0),
   tokensIn: integer("tokens_in").notNull().default(0),
+  tokensCached: integer("tokens_cached"),
   tokensOut: integer("tokens_out").notNull().default(0),
   output: text("output", { mode: "json" }).$type<unknown>(),
   error: text("error").notNull().default(""),
@@ -238,18 +284,18 @@ CREATE TABLE IF NOT EXISTS projects (
   lint_command TEXT NOT NULL DEFAULT '', typecheck_command TEXT NOT NULL DEFAULT '',
   gate_modes TEXT NOT NULL DEFAULT '{"lint":"blocking","typecheck":"blocking"}',
   extra_repos TEXT NOT NULL DEFAULT '[]', notes TEXT NOT NULL DEFAULT '', pipeline TEXT, setup TEXT,
-  issue_comments INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL);
+  issue_comments INTEGER NOT NULL DEFAULT 0, specs_on_base INTEGER NOT NULL DEFAULT 1, agent_profiles TEXT, created_at INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS changes (
   id TEXT PRIMARY KEY, project_id TEXT NOT NULL, slug TEXT NOT NULL, title TEXT NOT NULL, request TEXT NOT NULL,
   status TEXT NOT NULL, phase TEXT NOT NULL, iteration INTEGER NOT NULL DEFAULT 0, branch TEXT NOT NULL DEFAULT '',
   worktree_path TEXT NOT NULL DEFAULT '', base_commit TEXT NOT NULL DEFAULT '', lock_commit TEXT NOT NULL DEFAULT '',
   cost_usd REAL NOT NULL DEFAULT 0, tokens_in INTEGER NOT NULL DEFAULT 0, tokens_out INTEGER NOT NULL DEFAULT 0,
-  error TEXT NOT NULL DEFAULT '', pr_url TEXT NOT NULL DEFAULT '', explore INTEGER NOT NULL DEFAULT 0, type TEXT NOT NULL DEFAULT 'feature', applied_commit TEXT NOT NULL DEFAULT '', specs_local INTEGER NOT NULL DEFAULT 0, spec_archive TEXT NOT NULL DEFAULT '', pr_state TEXT NOT NULL DEFAULT '', applied_base TEXT NOT NULL DEFAULT '', shipped_at INTEGER, ship_note TEXT NOT NULL DEFAULT '', sync_conflicts TEXT NOT NULL DEFAULT '[]', parent_id TEXT NOT NULL DEFAULT '', issue_number INTEGER, issue_url TEXT NOT NULL DEFAULT '', estimate TEXT, pipeline TEXT NOT NULL, state TEXT NOT NULL,
+  error TEXT NOT NULL DEFAULT '', pr_url TEXT NOT NULL DEFAULT '', explore INTEGER NOT NULL DEFAULT 0, type TEXT NOT NULL DEFAULT 'feature', depth TEXT NOT NULL DEFAULT 'full', tokens_cached INTEGER, applied_commit TEXT NOT NULL DEFAULT '', specs_local INTEGER NOT NULL DEFAULT 0, specs_on_base INTEGER NOT NULL DEFAULT 0, spec_archive TEXT NOT NULL DEFAULT '', pr_state TEXT NOT NULL DEFAULT '', applied_base TEXT NOT NULL DEFAULT '', shipped_at INTEGER, ship_note TEXT NOT NULL DEFAULT '', sync_conflicts TEXT NOT NULL DEFAULT '[]', parent_id TEXT NOT NULL DEFAULT '', issue_number INTEGER, issue_url TEXT NOT NULL DEFAULT '', estimate TEXT, pipeline TEXT NOT NULL, state TEXT NOT NULL,
   created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS phase_runs (
   id TEXT PRIMARY KEY, change_id TEXT NOT NULL, phase TEXT NOT NULL, iteration INTEGER NOT NULL, agent TEXT NOT NULL,
   model TEXT NOT NULL DEFAULT '', effort TEXT NOT NULL DEFAULT '', status TEXT NOT NULL, session_id TEXT NOT NULL DEFAULT '',
-  commit_sha TEXT NOT NULL DEFAULT '', cost_usd REAL NOT NULL DEFAULT 0, tokens_in INTEGER NOT NULL DEFAULT 0,
+  commit_sha TEXT NOT NULL DEFAULT '', cost_usd REAL NOT NULL DEFAULT 0, tokens_in INTEGER NOT NULL DEFAULT 0, tokens_cached INTEGER,
   tokens_out INTEGER NOT NULL DEFAULT 0, output TEXT, error TEXT NOT NULL DEFAULT '', started_at INTEGER NOT NULL, ended_at INTEGER);
 CREATE INDEX IF NOT EXISTS phase_runs_change ON phase_runs(change_id);
 CREATE TABLE IF NOT EXISTS events (
@@ -297,6 +343,10 @@ function migrate(sqlite: Database.Database) {
   if (!has("changes", "specs_local")) sqlite.exec("ALTER TABLE changes ADD COLUMN specs_local INTEGER NOT NULL DEFAULT 0");
   if (!has("changes", "spec_archive")) sqlite.exec("ALTER TABLE changes ADD COLUMN spec_archive TEXT NOT NULL DEFAULT ''");
   const add = (col: string, def: string) => !has("changes", col) && sqlite.exec(`ALTER TABLE changes ADD COLUMN ${col} ${def}`);
+  // Changes from before specs went to the base branch keep them on their own branch; projects get the new way.
+  add("specs_on_base", "INTEGER NOT NULL DEFAULT 0");
+  if (!has("projects", "agent_profiles")) sqlite.exec("ALTER TABLE projects ADD COLUMN agent_profiles TEXT");
+  if (!has("projects", "specs_on_base")) sqlite.exec("ALTER TABLE projects ADD COLUMN specs_on_base INTEGER NOT NULL DEFAULT 1");
   add("pr_state", "TEXT NOT NULL DEFAULT ''");
   add("applied_base", "TEXT NOT NULL DEFAULT ''");
   add("shipped_at", "INTEGER");
@@ -306,6 +356,10 @@ function migrate(sqlite: Database.Database) {
   add("estimate", "TEXT");
   // Changes from before change types are Features (keeping their explore choice).
   add("type", "TEXT NOT NULL DEFAULT 'feature'");
+  // Changes from before depths are Full. Runs from before cached tokens were recorded keep NULL: not known.
+  add("depth", "TEXT NOT NULL DEFAULT 'full'");
+  add("tokens_cached", "INTEGER");
+  if (!has("phase_runs", "tokens_cached")) sqlite.exec("ALTER TABLE phase_runs ADD COLUMN tokens_cached INTEGER");
   if (!has("changes", "explore")) sqlite.exec("ALTER TABLE changes ADD COLUMN explore INTEGER NOT NULL DEFAULT 0");
   if (!has("decisions", "reviewed_at")) sqlite.exec("ALTER TABLE decisions ADD COLUMN reviewed_at INTEGER");
   // GitHub: the issue a change started from, the project's issue comments setting, imported PR comments.

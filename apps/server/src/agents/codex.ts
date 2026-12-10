@@ -1,9 +1,97 @@
-import { Codex } from "@openai/codex-sdk";
-import { existsSync } from "node:fs";
+import { Codex, type CodexOptions } from "@openai/codex-sdk";
+import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
-import { sessionTools } from "../tools.js";
-import { AgentError, clip, extractJson, tail, type AgentAdapter, type AgentRunRequest, type AgentRunResult } from "./types.js";
+import { sessionTools, type McpServer, type SessionTools } from "../tools.js";
+import { AgentError, clip, extractJson, ownShare, tail, type Usage, type AgentAdapter, type AgentRunRequest, type AgentRunResult } from "./types.js";
+
+const codexHome = () => process.env.CODEX_HOME || join(homedir(), ".codex");
+/** Keys that can go into a dotted `--config` path as they are. */
+const BARE = /^[A-Za-z0-9_-]+$/;
+
+const codexServer = (s: McpServer) =>
+  "command" in s
+    ? { command: s.command, args: s.args ?? [], ...(s.env && Object.keys(s.env).length ? { env: s.env } : {}) }
+    : { url: s.url, ...(s.headers && Object.keys(s.headers).length ? { http_headers: s.headers } : {}) };
+
+/** Skill files (`<dir>/<name>/SKILL.md`) in a folder. */
+function skillFiles(dir: string): string[] {
+  if (!existsSync(dir)) return [];
+  return readdirSync(dir)
+    .filter((n) => !n.startsWith("."))
+    .map((n) => join(dir, n, "SKILL.md"))
+    .filter((f) => existsSync(f));
+}
+
+/**
+ * Per-session `--config` overrides (~/.codex/config.toml is left untouched): Specloop's and the repository's MCP
+ * servers, and the user's own connectors, plugins and MCP servers turned off. Skills are in the prompt (see skills.ts), so
+ * the ones Codex would find by itself, the user's and the repository's, are off too.
+ */
+export function codexConfig(cwd: string, tools: SessionTools, home = codexHome()): { config: NonNullable<CodexOptions["config"]>; warnings: string[] } {
+  const warnings: string[] = [];
+  const servers: Record<string, ReturnType<typeof codexServer> | { enabled: false }> = {};
+  let toml = "";
+  try {
+    toml = readFileSync(join(home, "config.toml"), "utf8");
+  } catch {
+    // No personal configuration.
+  }
+  // `enabled = false` only for servers that exist: Codex rejects an entry without a transport.
+  for (const m of toml.matchAll(/^\s*\[mcp_servers\.(?:"([^"]+)"|([A-Za-z0-9_-]+))\]/gm)) {
+    const name = m[1] ?? m[2];
+    if (BARE.test(name)) servers[name] = { enabled: false };
+  }
+  for (const [name, s] of Object.entries(tools.repoServers)) {
+    if (!BARE.test(name)) warnings.push(`Codex can't use the MCP server "${name}": its name has characters other than letters, digits, - and _.`);
+    else if ("type" in s && s.type === "sse") warnings.push(`Codex can't use the MCP server "${name}": it doesn't support the SSE transport.`);
+    else servers[name] = codexServer(s);
+  }
+  for (const [name, s] of Object.entries(tools.mcpServers)) servers[name] = codexServer(s);
+  const off = [
+    ...skillFiles(join(home, "skills")),
+    ...skillFiles(join(homedir(), ".agents", "skills")),
+    ...[".agents", ".codex"].flatMap((d) => skillFiles(join(cwd, d, "skills"))),
+  ];
+  return {
+    config: {
+      features: { apps: false, plugins: false },
+      skills: { bundled: { enabled: false }, ...(off.length ? { config: off.map((path) => ({ path, enabled: false })) } : {}) },
+      ...(Object.keys(servers).length ? { mcp_servers: servers } : {}),
+    },
+    warnings,
+  };
+}
+
+/** What Codex started doing, for the current action: its event only comes once it has finished. */
+export function codexStep(item: { type: string; command?: string; server?: string; tool?: string }): { kind: "command" | "tool"; title: string } | null {
+  if (item.type === "command_execution") return { kind: "command", title: clip((item.command ?? "").trim().split("\n")[0], 200) || "Command" };
+  if (item.type === "mcp_tool_call") return { kind: "tool", title: `${item.server}.${item.tool}` };
+  if (item.type === "web_search") return { kind: "tool", title: "Web search" };
+  return null;
+}
+
+interface CodexTurnUsage {
+  input_tokens: number;
+  cached_input_tokens: number;
+  output_tokens: number;
+}
+
+/**
+ * A run's own usage. Codex reports the thread's running totals, also after a resume; `input_tokens` already contains
+ * the cached ones and `output_tokens` the reasoning. It reports tokens, not dollars.
+ */
+export function codexUsage(u: CodexTurnUsage | null, before?: Usage): Usage {
+  if (!u) return { costUsd: 0, tokensIn: 0, tokensCached: 0, tokensOut: 0 };
+  // A total below what was already charged means the thread started counting again.
+  const b = before && u.input_tokens >= before.tokensIn ? before : undefined;
+  return {
+    costUsd: 0,
+    tokensIn: ownShare(u.input_tokens, b?.tokensIn ?? 0),
+    tokensCached: ownShare(u.cached_input_tokens, b?.tokensCached ?? 0),
+    tokensOut: ownShare(u.output_tokens, b?.tokensOut ?? 0),
+  };
+}
 
 export const codexAdapter: AgentAdapter = {
   kind: "codex",
@@ -17,11 +105,9 @@ export const codexAdapter: AgentAdapter = {
   async run(req: AgentRunRequest): Promise<AgentRunResult> {
     const tools = await sessionTools(req.cwd, req.phase, req.docs);
     const apiKey = process.env.CODEX_API_KEY || process.env.OPENAI_API_KEY;
-    // MCP servers go in as per-session --config overrides; ~/.codex/config.toml is left untouched.
-    const codex = new Codex({
-      ...(apiKey ? { apiKey } : {}),
-      config: Object.keys(tools.mcpServers).length ? { mcp_servers: tools.mcpServers } : undefined,
-    });
+    const { config, warnings } = codexConfig(req.cwd, tools);
+    for (const w of [...tools.warnings, ...warnings]) req.onEvent({ kind: "warning", title: "The repository's .mcp.json", body: w });
+    const codex = new Codex({ ...(apiKey ? { apiKey } : {}), config });
     const options = {
       workingDirectory: req.cwd,
       additionalDirectories: req.additionalDirectories,
@@ -39,11 +125,17 @@ export const codexAdapter: AgentAdapter = {
     const { events } = await thread.runStreamed(prompt, { outputSchema: req.outputSchema, signal: req.signal });
 
     let finalText = "";
-    let tokensIn = 0;
-    let tokensOut = 0;
+    let usage: CodexTurnUsage | null = null;
+    const failed = (msg: string) =>
+      Object.assign(new AgentError(msg), { partial: { sessionId: thread.id ?? "", ...codexUsage(usage, req.sessionUsage) } });
 
     for await (const ev of events) {
       switch (ev.type) {
+        case "item.started": {
+          const step = codexStep(ev.item);
+          if (step) req.onStep?.(step);
+          break;
+        }
         case "item.completed": {
           const item = ev.item;
           if (item.type === "agent_message") {
@@ -71,17 +163,15 @@ export const codexAdapter: AgentAdapter = {
           break;
         }
         case "turn.completed":
-          tokensIn += ev.usage.input_tokens + ev.usage.cached_input_tokens;
-          tokensOut += ev.usage.output_tokens + ev.usage.reasoning_output_tokens;
+          usage = ev.usage;
           break;
         case "turn.failed":
-          throw new AgentError(`Codex turn failed: ${ev.error.message}`);
+          throw failed(`Codex turn failed: ${ev.error.message}`);
         case "error":
-          throw new AgentError(`Codex error: ${ev.message}`);
+          throw failed(`Codex error: ${ev.message}`);
       }
     }
 
-    // Codex reports tokens, not dollars.
-    return { output: extractJson(finalText), sessionId: thread.id ?? "", costUsd: 0, tokensIn, tokensOut };
+    return { output: extractJson(finalText), sessionId: thread.id ?? "", ...codexUsage(usage, req.sessionUsage) };
   },
 };

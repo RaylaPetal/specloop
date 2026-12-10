@@ -1,7 +1,8 @@
 import { existsSync } from "node:fs";
 import { cp, mkdir, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { dirname, join, relative, sep } from "node:path";
-import type { Change, Project } from "@specloop/shared";
+import { parseTasks, type Change, type Project, type TaskProgress } from "@specloop/shared";
+import { toPosix } from "./fsutil.js";
 import { DOCS_DIR } from "./paths.js";
 import { exec, execCode, git, gitRun } from "./shell.js";
 
@@ -146,6 +147,35 @@ export async function changeDocsSource(
   return dir ? { kind: "git", repo: project.repoPath, ref, dir } : null;
 }
 
+/** exploration → proposal → specs → design → tasks, the order the documents are written in. */
+const docRank = (f: string) => {
+  const i = ["exploration.md", "proposal.md", "specs/", "design.md", "tasks.md"].findIndex((p) => f.startsWith(p));
+  return i < 0 ? 9 : i;
+};
+
+/** A change's Markdown documents by path in its folder (forward slashes on every OS), in the order they are written. */
+export async function readDocs(source: DocsSource): Promise<Record<string, string>> {
+  const files =
+    source.kind === "dir"
+      ? (await readdir(source.dir, { recursive: true, withFileTypes: true })).filter((e) => e.isFile()).map((e) => toPosix(relative(source.dir, join(e.parentPath, e.name))))
+      : (await git(source.repo, ["ls-tree", "-r", "-z", "--name-only", source.ref, "--", `${source.dir}/`])).split("\0").map((f) => f.slice(source.dir.length + 1));
+  const docs: Record<string, string> = {};
+  for (const f of files.filter((f) => f.endsWith(".md")).sort((a, b) => docRank(a) - docRank(b) || a.localeCompare(b)))
+    docs[f] = source.kind === "dir" ? await readFile(join(source.dir, f), "utf8") : await git(source.repo, ["show", `${source.ref}:${source.dir}/${f}`]);
+  return docs;
+}
+
+/** How many of a change's tasks are ticked, from its tasks document; null without one. */
+export async function taskProgress(source: DocsSource | null): Promise<TaskProgress | null> {
+  if (!source) return null;
+  const text =
+    source.kind === "dir"
+      ? await readFile(join(source.dir, "tasks.md"), "utf8").catch(() => "")
+      : await git(source.repo, ["show", `${source.ref}:${source.dir}/tasks.md`]).catch(() => "");
+  const tasks = parseTasks(text);
+  return tasks.length ? { done: tasks.filter((t) => t.done).length, total: tasks.length } : null;
+}
+
 /** Text of a change's delta specs (`specs/<capability>/spec.md`), by capability path. */
 export async function readDeltas(source: DocsSource): Promise<Record<string, string>> {
   const out: Record<string, string> = {};
@@ -173,6 +203,11 @@ export async function readDeltas(source: DocsSource): Promise<Record<string, str
  */
 export async function specsIgnored(repo: string): Promise<boolean> {
   return (await gitRun(repo, ["check-ignore", "-q", "openspec/config.yaml"])).code === 0;
+}
+
+/** Whether git ignores new documents of changes, also in a repository that ignored openspec/ after tracking its config. */
+export async function changesIgnored(repo: string): Promise<boolean> {
+  return (await gitRun(repo, ["check-ignore", "-q", "openspec/changes/x/proposal.md"])).code === 0;
 }
 
 /** Copies the checkout's OpenSpec setup and specs (not other changes or the archive) into a fresh worktree. */

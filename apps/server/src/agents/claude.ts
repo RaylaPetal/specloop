@@ -1,10 +1,18 @@
-import { query, type HookCallback, type HookJSONOutput, type SDKMessage } from "@anthropic-ai/claude-agent-sdk";
+import { query, type Options, type HookCallback, type HookJSONOutput, type SDKMessage } from "@anthropic-ai/claude-agent-sdk";
 import { spawnProgram } from "../shell.js";
 import { existsSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
-import { gitBash, sessionTools } from "../tools.js";
-import { AgentError, clip, extractJson, type AgentAdapter, type AgentRunRequest, type AgentRunResult } from "./types.js";
+import { gitBash, sessionTools, type SessionTools } from "../tools.js";
+import { AgentError, clip, extractJson, ownShare, type Usage, type AgentAdapter, type AgentRunRequest, type AgentRunResult } from "./types.js";
+
+/** How a tool call reads in Activity: a command by what its agent says it does, else by the command itself. */
+export function describeTool(name: string, input: Record<string, unknown>): { kind: "file" | "command" | "tool"; title: string; body: string } {
+  const body = summarizeToolInput(name, input);
+  if (name !== "Bash") return { kind: name === "Write" || name === "Edit" ? "file" : "tool", title: name, body };
+  const title = (typeof input.description === "string" && input.description.trim()) || clip(body.trim().split("\n")[0], 200) || "Command";
+  return { kind: "command", title, body: title === body.trim() ? "" : body };
+}
 
 function summarizeToolInput(name: string, input: Record<string, unknown>): string {
   const pick = (k: string) => (typeof input[k] === "string" ? (input[k] as string) : "");
@@ -73,7 +81,52 @@ const rtkHook: HookCallback = (input, _id, { signal }) =>
     child.stdin.end(JSON.stringify(input));
   });
 
-const COSTLY_TOOLS = ["WebSearch", "WebFetch", "NotebookEdit", "Task", "Agent"];
+/**
+ * The session's options. Every tool definition is resent on every turn, so it gets only what the step uses: an
+ * allowlist of built-in tools, and Specloop's and the repository's MCP servers (never the user's own connectors). Skills
+ * are in the system prompt (see skills.ts), so Claude's own list is empty. Equal requests give equal options, so a continued session finds its cache.
+ */
+export function claudeOptions(req: AgentRunRequest, tools: SessionTools): Options {
+  return {
+    mcpServers: { ...tools.repoServers, ...Object.fromEntries(Object.entries(tools.mcpServers).map(([k, v]) => [k, { type: "stdio" as const, ...v }])) },
+    strictMcpConfig: true,
+    tools: ["Bash", "Read", "Grep", "Glob", ...(req.readOnly ? [] : ["Edit", "Write"])],
+    skills: [],
+    hooks: tools.rtk ? { PreToolUse: [{ matcher: "Bash", hooks: [rtkHook], timeout: 10 }] } : undefined,
+    cwd: req.cwd,
+    additionalDirectories: req.additionalDirectories,
+    model: req.config.model || undefined,
+    effort: req.config.effort,
+    maxTurns: req.config.maxTurns ?? undefined,
+    // Counts what this run spends, also when it continues a session.
+    maxBudgetUsd: req.config.budgetUsd ?? undefined,
+    systemPrompt: { type: "preset", preset: "claude_code", append: req.systemPrompt + tools.instructions },
+    // Load the repo's CLAUDE.md / project settings so agents follow house rules.
+    settingSources: ["project"],
+    outputFormat: { type: "json_schema", schema: req.outputSchema },
+    // Unattended: no human to approve tool calls. Worktree isolation is the safety boundary.
+    permissionMode: "bypassPermissions",
+    allowDangerouslySkipPermissions: true,
+    resume: req.resumeSessionId || undefined,
+  };
+}
+
+interface ClaudeResult {
+  total_cost_usd?: number;
+  usage?: { input_tokens?: number; output_tokens?: number; cache_read_input_tokens?: number | null; cache_creation_input_tokens?: number | null };
+}
+
+/** A run's own usage. On a continued session `total_cost_usd` is the session's running total; `usage` is the run's. */
+export function claudeUsage(result: ClaudeResult, before?: Usage): Usage {
+  const u = result.usage ?? {};
+  const cached = u.cache_read_input_tokens ?? 0;
+  return {
+    costUsd: ownShare(result.total_cost_usd ?? 0, before?.costUsd ?? 0),
+    tokensIn: (u.input_tokens ?? 0) + (u.cache_creation_input_tokens ?? 0) + cached,
+    tokensCached: cached,
+    tokensOut: u.output_tokens ?? 0,
+  };
+}
 
 export const claudeAdapter: AgentAdapter = {
   kind: "claude",
@@ -91,31 +144,8 @@ export const claudeAdapter: AgentAdapter = {
     req.signal.addEventListener("abort", () => abortController.abort(), { once: true });
 
     const tools = await sessionTools(req.cwd, req.phase, req.docs);
-    const q = query({
-      prompt: req.prompt,
-      options: {
-        mcpServers: Object.fromEntries(Object.entries(tools.mcpServers).map(([k, v]) => [k, { type: "stdio" as const, ...v }])),
-        hooks: tools.rtk ? { PreToolUse: [{ matcher: "Bash", hooks: [rtkHook], timeout: 10 }] } : undefined,
-        cwd: req.cwd,
-        additionalDirectories: req.additionalDirectories,
-        model: req.config.model || undefined,
-        effort: req.config.effort,
-        maxTurns: req.config.maxTurns ?? undefined,
-        maxBudgetUsd: req.config.budgetUsd ?? undefined,
-        systemPrompt: { type: "preset", preset: "claude_code", append: req.systemPrompt + tools.instructions },
-        // Load the repo's CLAUDE.md / project settings so agents follow house rules.
-        settingSources: ["project"],
-        outputFormat: { type: "json_schema", schema: req.outputSchema },
-        // Unattended: no human to approve tool calls. Worktree isolation is the safety boundary.
-        permissionMode: "bypassPermissions",
-        allowDangerouslySkipPermissions: true,
-        // Every tool definition is resent on every turn. Web tools and subagents cost a lot and Context7 covers docs.
-        disallowedTools: [...COSTLY_TOOLS, ...(req.readOnly ? ["Write", "Edit", "MultiEdit"] : [])],
-        resume: req.resumeSessionId || undefined,
-        env: claudeEnv(),
-        abortController,
-      },
-    });
+    for (const w of tools.warnings) req.onEvent({ kind: "warning", title: "The repository's .mcp.json", body: w });
+    const q = query({ prompt: req.prompt, options: { ...claudeOptions(req, tools), env: claudeEnv(), abortController } });
 
     let sessionId = "";
     let result: Extract<SDKMessage, { type: "result" }> | null = null;
@@ -129,8 +159,7 @@ export const claudeAdapter: AgentAdapter = {
             req.onEvent({ kind: "thinking", title: "Thinking", body: clip(block.thinking, 2000) });
           else if (block.type === "tool_use") {
             const input = (block.input ?? {}) as Record<string, unknown>;
-            const kind = block.name === "Write" || block.name === "Edit" ? "file" : block.name === "Bash" ? "command" : "tool";
-            req.onEvent({ kind, title: block.name, body: summarizeToolInput(block.name, input) });
+            req.onEvent(describeTool(block.name, input));
           }
         }
       } else if (msg.type === "result") {
@@ -139,13 +168,7 @@ export const claudeAdapter: AgentAdapter = {
     }
 
     if (!result) throw new AgentError("Claude session ended without a result");
-    const usage = result.usage as { input_tokens?: number; output_tokens?: number; cache_read_input_tokens?: number };
-    const base = {
-      sessionId,
-      costUsd: result.total_cost_usd ?? 0,
-      tokensIn: (usage.input_tokens ?? 0) + (usage.cache_read_input_tokens ?? 0),
-      tokensOut: usage.output_tokens ?? 0,
-    };
+    const base = { sessionId, ...claudeUsage(result, req.sessionUsage) };
     if (result.subtype !== "success") {
       throw Object.assign(new AgentError(`Claude run failed: ${result.subtype}`), { partial: base });
     }

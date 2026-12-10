@@ -123,6 +123,9 @@ function ProposalReview({ detail, onOpenTab }: { detail: ChangeDetail; onOpenTab
   const { data: docs } = useQuery({ queryKey: ["docs", id], queryFn: () => api.docs(id) });
   const proposal = docs?.["proposal.md"] ?? "";
   const out = lastOutput(detail, "propose");
+  // Quick stops once, for the whole spec.
+  const quick = detail.change.depth === "quick";
+  const name = quick ? "Spec" : "Proposal";
   const revision = detail.runs.filter((r) => r.phase === "propose" && r.status === "succeeded").length;
   const [mode, setMode] = useState<"view" | "edit" | "request">("view");
   const [draft, setDraft] = useState("");
@@ -151,7 +154,7 @@ function ProposalReview({ detail, onOpenTab }: { detail: ChangeDetail; onOpenTab
   const error = accept.error ?? save.error ?? request.error;
 
   return (
-    <Card icon={<FileText size={16} />} kicker={revision > 1 ? `Proposal, revision ${revision}` : "Proposal"} title="Does this look right? Nothing gets built until you accept it.">
+    <Card icon={<FileText size={16} />} kicker={revision > 1 ? `${name}, revision ${revision}` : name} title="Does this look right? Nothing gets built until you accept it.">
       {mode === "edit" ? (
         <div>
           <Textarea aria-label="Proposal" rows={18} className="font-mono text-[13px]" value={draft} onChange={(e) => setDraft(e.target.value)} autoFocus />
@@ -175,6 +178,7 @@ function ProposalReview({ detail, onOpenTab }: { detail: ChangeDetail; onOpenTab
               {out.affectedAreas.length > 8 && <span className="text-xs text-ink-faint">+{out.affectedAreas.length - 8} more</span>}
             </div>
           )}
+          {quick && <p className="text-sm text-ink-soft">The delta specs and tasks are written too. Accepting approves all of it, and the acceptance tests come next.</p>}
           {!!out?.risks.length && (
             <p className="text-sm text-ink-soft">
               <span className="font-medium text-wait">Risks: </span>
@@ -238,7 +242,7 @@ function ProposalReview({ detail, onOpenTab }: { detail: ChangeDetail; onOpenTab
         )}
         <span className="ml-auto flex items-center gap-4">
           <JudgementCalls detail={detail} onOpenTab={onOpenTab} />
-          <button onClick={() => onOpenTab("Spec")} className="text-sm text-ink-soft underline-offset-2 hover:text-ink hover:underline">Full proposal</button>
+          <button onClick={() => onOpenTab("Spec")} className="text-sm text-ink-soft underline-offset-2 hover:text-ink hover:underline">{quick ? "Specs and tasks" : "Full proposal"}</button>
         </span>
       </footer>
     </Card>

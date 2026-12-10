@@ -2,14 +2,20 @@ import { Hono } from "hono";
 import { streamSSE } from "hono/streaming";
 import { z } from "zod";
 import { existsSync } from "node:fs";
-import { lstat, readdir, readFile } from "node:fs/promises";
+import { lstat, readdir } from "node:fs/promises";
 import { basename, isAbsolute, join, resolve } from "node:path";
 import { isInside, isUncPath, removeDir, samePath, splitCommand, toPosix, userPath } from "./fsutil.js";
 import {
   AGENT_KINDS,
+  AGENT_PHASES,
+  AGENT_ROLES,
+  AgentProfileSchema,
   CHANGE_TYPE_PRESETS,
   CHANGE_TYPES,
   changePhases,
+  depthFor,
+  DEPTHS,
+  quickPipeline,
   deliveryRefusal,
   exploreFor,
   INSIGHT_PERIODS,
@@ -18,29 +24,33 @@ import {
   PipelineConfigSchema,
   TOOL_IDS,
   type AgentAvailability,
+  type AgentProfilesView,
   type ChangeDetail,
   type InsightsFilters,
   type StreamMessage,
 } from "@specloop/shared";
 import { adapters } from "./agents/index.js";
 import { DEMO_PIPELINE, seedDemo } from "./demo.js";
-import { branchOf, newChangeRow, type Engine } from "./engine.js";
+import { branchOf, freeSlug, newChangeRow, takenNames, type Engine } from "./engine.js";
 import { modelCatalog } from "./models.js";
 import { DATA_DIR, WORKTREES_DIR } from "./paths.js";
-import { isSetupRunning, startSetup } from "./setup.js";
+import { isSetupRunning, SETUP_BRANCH, startSetup } from "./setup.js";
+import { globalProfiles, listSkills, projectProfiles, saveProfile } from "./profiles.js";
+import { samplePrompt } from "./sample-prompt.js";
 import { installTool, machineStatus, toolStatus } from "./tools.js";
 import { PrError, pushAndOpenPr } from "./pr.js";
 import { commentOnIssue, getIssue, listIssues } from "./github.js";
 import { applyToBase } from "./merge.js";
 import type { DeliveryWatcher } from "./delivery.js";
-import { behindBase, unpushed } from "./sync.js";
-import { changeDocsSource, SPEC_DIFF_EXCLUDES } from "./openspec.js";
+import { AdoptError, adoptChange, listRepoChanges, readRepoChange } from "./repo-changes.js";
+import { baseSpecCommits, behindBase, unpushed } from "./sync.js";
+import { changeDocsSource, readDocs, SPEC_DIFF_EXCLUDES, taskProgress } from "./openspec.js";
 import { allSpecs, listCapabilities, readCapability, traceCapability } from "./specs.js";
 import { estimateCost } from "./estimate.js";
 import { buildInbox } from "./inbox.js";
 import { computeInsights } from "./insights.js";
 import { envName, LIMIT_KEYS, LIMIT_MAX, LIMIT_MIN, readLimits } from "./limits.js";
-import { git, spawnProgram } from "./shell.js";
+import { git, gitRun, spawnProgram } from "./shell.js";
 import type { Store } from "./store.js";
 import type { Change } from "@specloop/shared";
 
@@ -60,6 +70,7 @@ const ProjectInput = z.object({
   pipeline: PipelineConfigSchema.nullable().default(null),
   /** Optional with no default, so a PATCH that leaves it out keeps the saved value. */
   issueComments: z.boolean().optional(),
+  specsOnBase: z.boolean().optional(),
 });
 
 const ChangeInput = z.object({
@@ -71,6 +82,8 @@ const ChangeInput = z.object({
   explore: z.boolean().default(false),
   /** What kind of work it is: sets the steps it runs. */
   type: z.enum(CHANGE_TYPES).default("feature"),
+  /** Quick (the whole spec in one run, lighter settings) or Full. */
+  depth: z.enum(DEPTHS).default("full"),
   /** Follow up on this finished change. */
   parentId: z.string().optional(),
   /** Indices into the parent's leftover review issues, added to the request. */
@@ -103,6 +116,31 @@ export function api(store: Store, engine: Engine, delivery?: DeliveryWatcher) {
     if (body.pipeline) store.setSetting("pipeline", body.pipeline);
     if (body.editor !== undefined) store.setSetting("editor", body.editor);
     return c.json({ pipeline: store.defaultPipeline(), editor: store.getSetting("editor", "code") });
+  });
+
+  // ---- agents: instructions and skills, global and per project
+  app.get("/agent-profiles", (c) => {
+    const id = c.req.query("projectId");
+    const project = id ? store.getProject(id) : null;
+    if (project === undefined) return c.json({ error: "project not found" }, 404);
+    const view: AgentProfilesView = { global: globalProfiles(store), project: project && projectProfiles(project), skills: listSkills(store, project) };
+    return c.json(view);
+  });
+  app.put("/agent-profiles", async (c) => {
+    const body = z.object({ projectId: z.string().optional(), role: z.enum(AGENT_ROLES), profile: AgentProfileSchema }).parse(await c.req.json());
+    const project = body.projectId ? store.getProject(body.projectId) : null;
+    if (project === undefined) return c.json({ error: "project not found" }, 404);
+    // Includes given skills that are gone, so the rest of the profile can still be saved.
+    const known = listSkills(store, project);
+    const unknown = [...body.profile.skills.filter((id) => !known.some((s) => s.id === id && s.source === "user"))];
+    if (unknown.length) return c.json({ error: `No such skill: ${unknown.map((id) => id.replace(/^\w+:/, "")).join(", ")}` }, 400);
+    saveProfile(store, project, body.role, body.profile);
+    return c.json({ global: globalProfiles(store), project: project && projectProfiles(store.getProject(project.id)!) });
+  });
+  /** What Specloop itself tells a step, with placeholders for what depends on the change. */
+  app.get("/agent-prompts/:phase", (c) => {
+    const phase = z.enum(AGENT_PHASES).parse(c.req.param("phase"));
+    return c.json(samplePrompt(phase, z.enum(DEPTHS).default("full").parse(c.req.query("depth") || undefined)));
   });
 
   app.get("/settings/limits", (c) => c.json(readLimits(store)));
@@ -168,10 +206,15 @@ export function api(store: Store, engine: Engine, delivery?: DeliveryWatcher) {
     const project = await seedDemo(store, join(DATA_DIR, "demo-repo"));
     if (project.setup?.status !== "ready") startSetup(store, project.id);
     const row = newChangeRow(project, "Add slugify utility", "Add a slugify(text, { maxLength }) helper that turns titles into URL-safe ASCII slugs.", DEMO_PIPELINE);
+    const taken = await takenNames(project);
+    row.slug = freeSlug(store, project.id, row.title, taken);
     store.insertChange(row);
     store.addEvent(row.id, null, "status", "Waiting for the demo project's setup to finish");
     // Queue once setup is done, so the run starts from the branch setup prepared.
-    void waitForSetup(store, project.id).then(() => engine.enqueue(row.id));
+    void waitForSetup(store, project.id)
+      // The sample repository has no pull request to merge its setup with. Fails harmlessly when that was done before.
+      .then(() => gitRun(project.repoPath, ["merge", "--ff-only", "-q", SETUP_BRANCH]))
+      .then(() => engine.enqueue(row.id));
     return c.json({ projectId: project.id, changeId: row.id });
   });
   app.patch("/projects/:id", async (c) => {
@@ -218,11 +261,9 @@ export function api(store: Store, engine: Engine, delivery?: DeliveryWatcher) {
         request += `\n\nAlso address these issues the review of "${parent.title}" left open:\n${picked.map((i) => `- ${i.file ? `\`${i.file}\`: ` : ""}${i.description}`).join("\n")}`;
     }
     const issue = body.issueNumber ? { number: body.issueNumber, url: body.issueUrl } : undefined;
-    const row = {
-      ...newChangeRow(project, body.title, request, pipeline, body.explore, body.type, issue),
-      parentId: body.parentId ?? "",
-      estimate: estimateCost(store, project.id, pipeline, { type: body.type, explore: exploreFor(body.type, body.explore) }),
-    };
+    const fresh = newChangeRow(project, body.title, request, pipeline, body.explore, body.type, issue, body.depth, !!body.pipeline);
+    const taken = await takenNames(project);
+    const row = { ...fresh, slug: freeSlug(store, project.id, body.title, taken), parentId: body.parentId ?? "", estimate: estimateCost(store, project.id, fresh.pipeline, fresh) };
     store.insertChange(row);
     engine.enqueue(row.id);
     if (issue && project.issueComments) {
@@ -251,6 +292,9 @@ export function api(store: Store, engine: Engine, delivery?: DeliveryWatcher) {
       gateBaseline: store.getChangeRow(change.id)!.state.gateBaseline,
       checkpoints: store.listCheckpoints(change.id),
       behind: await behindBase(change, store.getProject(change.projectId)!).catch(() => null),
+      lastStep: change.status === "running" ? engine.lastStep(change.id) : null,
+      taskProgress: await taskProgress(await changeDocsSource(change, store.getProject(change.projectId))).catch(() => null),
+      baseSpecCommits: await baseSpecCommits(store.getProject(change.projectId)!).catch(() => 0),
       unpushed: await unpushed(change, store.getProject(change.projectId)!.repoPath),
       parent: change.parentId ? store.link(change.parentId) : null,
       followUps: store.followUps(change.id),
@@ -273,17 +317,7 @@ export function api(store: Store, engine: Engine, delivery?: DeliveryWatcher) {
     const change = store.getChange(c.req.param("id"));
     if (!change) return c.json({});
     const source = await changeDocsSource(change, store.getProject(change.projectId), true);
-    const dir = source?.kind === "dir" ? source.dir : null;
-    const docs: Record<string, string> = {};
-    if (dir) {
-      // exploration → proposal → specs → design → tasks, the order they are written in.
-      const rank = (f: string) => ["exploration.md", "proposal.md", "specs/", "design.md", "tasks.md"].findIndex((p) => f.startsWith(p));
-      // Keys with forward slashes on every OS (readdir gives backslashes on Windows).
-      const files = (await readdir(dir, { recursive: true })).filter((f) => f.endsWith(".md")).map(toPosix);
-      files.sort((a, b) => (rank(a) === -1 ? 9 : rank(a)) - (rank(b) === -1 ? 9 : rank(b)) || a.localeCompare(b));
-      for (const f of files) docs[f] = await readFile(join(dir, f), "utf8");
-    }
-    return c.json(docs);
+    return c.json(source ? await readDocs(source) : {});
   });
   app.get("/changes/:id/diff", async (c) => {
     const change = store.getChange(c.req.param("id"));
@@ -330,7 +364,7 @@ export function api(store: Store, engine: Engine, delivery?: DeliveryWatcher) {
     });
   action("pause", (id) => engine.pause(id));
   action("resume", (id) => engine.resume(id));
-  action("cancel", (id) => engine.cancel(id));
+  action("cancel", (id, body) => engine.cancel(id, body.removeSpec === true));
   action("approve", (id, body) => engine.approve(id, typeof body.notes === "string" ? body.notes : ""));
   // A finished spike goes on as a Feature that explored; its estimate becomes the Feature's (Explore included).
   action("continue", (id, body) => {
@@ -358,9 +392,11 @@ export function api(store: Store, engine: Engine, delivery?: DeliveryWatcher) {
     const project = store.getProject(c.req.param("id"));
     if (!project) return c.json({ error: "not found" }, 404);
     const raw = c.req.query("pipeline");
-    const pipeline = raw ? PipelineConfigSchema.parse(JSON.parse(raw)) : (project.pipeline ?? store.defaultPipeline());
     const type = z.enum(CHANGE_TYPES).default("feature").parse(c.req.query("type") || undefined);
-    return c.json({ estimate: estimateCost(store, project.id, pipeline, { type, explore: exploreFor(type, c.req.query("explore") === "1") }) });
+    const depth = depthFor(type, z.enum(DEPTHS).default("full").parse(c.req.query("depth") || undefined));
+    const inherited = project.pipeline ?? store.defaultPipeline();
+    const pipeline = raw ? PipelineConfigSchema.parse(JSON.parse(raw)) : depth === "quick" ? quickPipeline(inherited) : inherited;
+    return c.json({ estimate: estimateCost(store, project.id, pipeline, { type, depth, explore: exploreFor(type, c.req.query("explore") === "1", depth) }) });
   });
 
   // ---- a project's GitHub issues (New change form)
@@ -384,6 +420,30 @@ export function api(store: Store, engine: Engine, delivery?: DeliveryWatcher) {
       return c.json(await getIssue(project.repoPath, n));
     } catch (e) {
       if (e instanceof PrError) return c.json({ error: e.message }, e.status);
+      throw e;
+    }
+  });
+
+  // ---- open changes in the repositories that Specloop didn't make
+  app.get("/repo-changes", async (c) => {
+    const id = c.req.query("projectId");
+    return c.json(await listRepoChanges(store, store.listProjects().filter((p) => !id || p.id === id)));
+  });
+  app.get("/projects/:id/repo-changes/:slug", async (c) => {
+    const project = store.getProject(c.req.param("id"));
+    const found = project && (await readRepoChange(store, project, c.req.param("slug")));
+    return found ? c.json(found) : c.json({ error: "No such open change in the repository" }, 404);
+  });
+  app.post("/projects/:id/repo-changes/:slug/adopt", async (c) => {
+    const project = store.getProject(c.req.param("id"));
+    if (!project) return c.json({ error: "not found" }, 404);
+    const body = z
+      .object({ type: z.enum(CHANGE_TYPES).default("feature"), depth: z.enum(DEPTHS).default("full"), pipeline: PipelineConfigSchema.optional() })
+      .parse(await c.req.json());
+    try {
+      return c.json(await adoptChange(store, engine, project, c.req.param("slug"), body));
+    } catch (e) {
+      if (e instanceof AdoptError) return c.json({ error: e.message }, e.status);
       throw e;
     }
   });
@@ -484,9 +544,17 @@ export function api(store: Store, engine: Engine, delivery?: DeliveryWatcher) {
     const body = (await c.req.json().catch(() => ({}))) as Record<string, unknown>;
     const phase = z.enum(PIPELINE).parse(body.phase ?? change.phase);
     // Only the steps the type runs; rerunning a Feature from Explore turns Explore on.
-    if (!changePhases(change).includes(phase) && !(phase === "explore" && change.type === "feature"))
+    if (!changePhases(change).includes(phase) && !(phase === "explore" && change.type === "feature" && change.depth === "full"))
       return c.json({ error: `A ${CHANGE_TYPE_PRESETS[change.type].label.toLowerCase()} doesn't run ${PHASE_LABEL[phase]}` }, 400);
-    engine.retryFrom(id, phase, typeof body.instruction === "string" ? body.instruction : "");
+    const depth = z.enum(DEPTHS).optional().parse(body.depth);
+    if (depth === "quick" && change.depth !== "quick") return c.json({ error: "A Full change can't become Quick" }, 400);
+    const asFull = depth === "full" && change.depth === "quick";
+    if (asFull && phase !== changePhases(change)[0]) return c.json({ error: "Rerun from the first step to run the change as Full" }, 400);
+    engine.retryFrom(id, phase, typeof body.instruction === "string" ? body.instruction : "", asFull);
+    if (asFull) {
+      const full = store.getChange(id)!;
+      store.updateChange(id, { estimate: estimateCost(store, full.projectId, full.pipeline, full) });
+    }
     return c.json(store.getChange(id));
   });
 
@@ -572,6 +640,16 @@ export function api(store: Store, engine: Engine, delivery?: DeliveryWatcher) {
 
   app.delete("/changes/:id", async (c) => {
     const change = store.getChange(c.req.param("id"));
+    if (change && c.req.query("removeSpec") === "1") {
+      try {
+        await engine.refuseIfBusy(change.id);
+        await engine.cancel(change.id);
+        await engine.settled(change.id);
+        await engine.removeSpec(change.id);
+      } catch (e) {
+        return c.json({ error: (e as Error).message }, 409);
+      }
+    }
     if (change) await removeChange(store, engine, change, c.req.query("deleteBranch") === "1");
     return c.json({ ok: true });
   });
@@ -636,9 +714,9 @@ export function api(store: Store, engine: Engine, delivery?: DeliveryWatcher) {
       let wake: (() => void) | null = null;
       const onMsg = (m: StreamMessage) => {
         if (changeId) {
-          const cid = m.type === "event" ? m.event.changeId : m.change.id;
+          const cid = m.type === "event" ? m.event.changeId : m.type === "step" ? m.changeId : m.change.id;
           if (cid !== changeId) return;
-        } else if (m.type === "event") return; // board only needs change updates
+        } else if (m.type !== "change") return; // board only needs change updates
         queue.push(m);
         wake?.();
       };

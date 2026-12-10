@@ -291,10 +291,10 @@ describe("prompts by type", () => {
 });
 
 describe("library docs by type", () => {
-  it("gives an upgrade's proposal Context7, which a feature's proposal doesn't get", async () => {
+  it("gives every spec step Context7, so they can share a session, and not the review", async () => {
     const { wantsDocs } = await import("../src/tools.js");
+    for (const phase of ["propose", "design", "tasks"] as const) expect(wantsDocs("feature", phase)).toBe(true);
     expect(wantsDocs("upgrade", "propose")).toBe(true);
-    expect(wantsDocs("feature", "propose")).toBe(false);
     expect(wantsDocs("feature", "implement")).toBe(true);
     expect(wantsDocs("bugfix", "review")).toBe(false);
   });

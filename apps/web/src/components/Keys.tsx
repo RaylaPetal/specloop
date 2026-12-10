@@ -3,7 +3,7 @@
 import { useEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode } from "react";
 import { useNavigate } from "@tanstack/react-router";
 import { useQuery } from "@tanstack/react-query";
-import { BookOpen, ChartColumn, CornerDownLeft, FolderGit2, Github, Inbox, LayoutGrid, Search, SlidersHorizontal, Zap } from "lucide-react";
+import { BookOpen, Bot, ChartColumn, CornerDownLeft, FolderGit2, Github, Inbox, LayoutGrid, Search, SlidersHorizontal, Zap } from "lucide-react";
 import { api } from "../api";
 import { ALL_SPECS_KEY } from "../pages/Specs";
 import { STATUS_META } from "./status";
@@ -168,7 +168,7 @@ function Palette({ onClose, onHelp }: { onClose: () => void; onHelp: () => void 
   useEffect(() => ref.current?.showModal(), []);
 
   const items = useMemo<Item[]>(() => {
-    const go = (to: "/inbox" | "/" | "/insights" | "/specs" | "/projects" | "/settings") => () => void nav({ to });
+    const go = (to: "/inbox" | "/" | "/insights" | "/specs" | "/agents" | "/projects" | "/settings") => () => void nav({ to });
     const t = q.trim().toLowerCase();
     const all: Item[] = [
       ...pageActions.map((a) => ({ id: `a:${a.id}`, group: "This change", label: a.label, icon: <Zap size={14} />, run: a.run })),
@@ -179,6 +179,7 @@ function Palette({ onClose, onHelp }: { onClose: () => void; onHelp: () => void 
       { id: "p:/", group: "Pages", label: "Changes", icon: <LayoutGrid size={14} />, run: go("/") },
       { id: "p:/insights", group: "Pages", label: "Insights", icon: <ChartColumn size={14} />, run: go("/insights") },
       { id: "p:/specs", group: "Pages", label: "Specs", icon: <BookOpen size={14} />, run: go("/specs") },
+      { id: "p:/agents", group: "Pages", label: "Agents", icon: <Bot size={14} />, run: go("/agents") },
       { id: "p:/projects", group: "Pages", label: "Projects", icon: <FolderGit2 size={14} />, run: go("/projects") },
       { id: "p:/settings", group: "Pages", label: "Settings", icon: <SlidersHorizontal size={14} />, run: go("/settings") },
       // The 8 most recent until a search narrows them down.

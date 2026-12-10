@@ -255,7 +255,7 @@ function buildMenu() {
     { role: "editMenu" },
     {
       label: "View",
-      submenu: [{ label: "Inbox", accelerator: "CmdOrCtrl+I", click: go("/inbox") }, { label: "Insights", click: go("/insights") }, { label: "Specs", click: go("/specs") }, { type: "separator" }, { role: "reload" }, { role: "toggleDevTools" }, { type: "separator" }, { role: "resetZoom" }, { role: "zoomIn" }, { role: "zoomOut" }, { type: "separator" }, { role: "togglefullscreen" }],
+      submenu: [{ label: "Inbox", accelerator: "CmdOrCtrl+I", click: go("/inbox") }, { label: "Insights", click: go("/insights") }, { label: "Specs", click: go("/specs") }, { label: "Agents", click: go("/agents") }, { type: "separator" }, { role: "reload" }, { role: "toggleDevTools" }, { type: "separator" }, { role: "resetZoom" }, { role: "zoomIn" }, { role: "zoomOut" }, { type: "separator" }, { role: "togglefullscreen" }],
     },
     { role: "windowMenu" },
   ];

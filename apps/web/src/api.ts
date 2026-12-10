@@ -4,9 +4,13 @@ import type {
   ChangedFile,
   AgentAvailability,
   AgentEvent,
+  AgentPhase,
+  AgentProfile,
+  AgentProfilesView,
+  AgentRole,
   Change,
   ChangeDetail,
-  ChangeType,
+  ChangeType, Depth,
   Phase,
   PipelineConfig,
   Project,
@@ -17,8 +21,11 @@ import type {
   CostEstimate,
   Decision,
   Inbox,
+  RepoChange,
+  RepoChanges,
   Insights,
   IssueSummary,
+  LastStep,
   InsightsFilters,
   StreamMessage,
   ModelCatalog,
@@ -48,7 +55,7 @@ export interface WorktreeUsage {
   worktrees: { changeId: string; title: string; status: Change["status"]; delivery: Change["delivery"]; path: string; bytes: number }[];
 }
 
-export type ProjectInput = Omit<Project, "id" | "createdAt" | "setup">;
+export type ProjectInput = Omit<Project, "id" | "createdAt" | "setup" | "agentProfiles">;
 /** When a change's pull request comments were last read, and why that failed if it did. */
 export interface GithubStatus {
   checkedAt: number | null;
@@ -64,6 +71,9 @@ export const api = {
   models: () => req<ModelCatalog>("GET", "/models"),
   settings: () => req<Settings>("GET", "/settings"),
   saveSettings: (s: Partial<Settings>) => req<Settings>("PUT", "/settings", s),
+  agentProfiles: (projectId?: string) => req<AgentProfilesView>("GET", `/agent-profiles${projectId ? `?projectId=${encodeURIComponent(projectId)}` : ""}`),
+  saveAgentProfile: (b: { projectId?: string; role: AgentRole; profile: AgentProfile }) => req<Pick<AgentProfilesView, "global" | "project">>("PUT", "/agent-profiles", b),
+  agentPrompt: (phase: AgentPhase, depth: Depth) => req<{ system: string; prompt: string }>("GET", `/agent-prompts/${phase}?depth=${depth}`),
   projects: () => req<Project[]>("GET", "/projects"),
   createProject: (p: Partial<ProjectInput>) => req<Project>("POST", "/projects", p),
   updateProject: (id: string, p: Partial<ProjectInput>) => req<Project>("PATCH", `/projects/${id}`, p),
@@ -74,10 +84,15 @@ export const api = {
   installTool: (id: ToolId) => req<ToolStatus>("POST", `/tools/${id}/install`),
   demo: () => req<{ projectId: string; changeId: string }>("POST", "/demo"),
   changes: () => req<Change[]>("GET", "/changes"),
+  /** Open OpenSpec changes in the repositories that Specloop didn't make. */
+  repoChanges: (projectId?: string) => req<RepoChanges>("GET", `/repo-changes${projectId ? `?projectId=${projectId}` : ""}`),
+  repoChange: (projectId: string, slug: string) => req<{ change: RepoChange; docs: Record<string, string> }>("GET", `/projects/${projectId}/repo-changes/${encodeURIComponent(slug)}`),
+  adoptRepoChange: (projectId: string, slug: string, body: { type: ChangeType; depth: Depth; pipeline?: PipelineConfig }) =>
+    req<Change>("POST", `/projects/${projectId}/repo-changes/${encodeURIComponent(slug)}/adopt`, body),
   limits: () => req<Limits>("GET", "/settings/limits"),
   saveLimits: (l: Partial<Record<LimitKey, number>>) => req<Limits>("PUT", "/settings/limits", l),
-  estimate: (projectId: string, pipeline: PipelineConfig | undefined, type: ChangeType, explore: boolean) =>
-    req<{ estimate: CostEstimate | null }>("GET", `/projects/${projectId}/estimate?${new URLSearchParams({ ...(pipeline ? { pipeline: JSON.stringify(pipeline) } : {}), type, explore: explore ? "1" : "0" })}`),
+  estimate: (projectId: string, pipeline: PipelineConfig | undefined, type: ChangeType, depth: Depth, explore: boolean) =>
+    req<{ estimate: CostEstimate | null }>("GET", `/projects/${projectId}/estimate?${new URLSearchParams({ ...(pipeline ? { pipeline: JSON.stringify(pipeline) } : {}), type, depth, explore: explore ? "1" : "0" })}`),
   specs: (projectId: string) => req<{ local: boolean; capabilities: Capability[] }>("GET", `/projects/${projectId}/specs`),
   allSpecs: () => req<ProjectSpecs[]>("GET", "/specs"),
   trace: (projectId: string, path: string) => req<CapabilityTrace>("GET", `/projects/${projectId}/trace/${path.split("/").map(encodeURIComponent).join("/")}`),
@@ -86,6 +101,7 @@ export const api = {
     projectId: string;
     title: string;
     request: string;
+    depth: Depth;
     pipeline?: PipelineConfig;
     type?: ChangeType;
     explore?: boolean;
@@ -110,7 +126,7 @@ export const api = {
   continueAsFeature: (id: string, notes: string) => req<Change>("POST", `/changes/${id}/continue`, { notes }),
   requestChanges: (id: string, feedback: string) => req<Change>("POST", `/changes/${id}/request-changes`, { feedback }),
   saveDoc: (id: string, file: string, content: string) => req("PUT", `/changes/${id}/docs`, { file, content }),
-  retry: (id: string, phase: Phase, instruction = "") => req<Change>("POST", `/changes/${id}/retry`, { phase, instruction }),
+  retry: (id: string, phase: Phase, instruction = "", depth?: Depth) => req<Change>("POST", `/changes/${id}/retry`, { phase, instruction, depth }),
   applyToBase: (id: string) => req<{ base: string; checkout: string; files: string[]; change: Change }>("POST", `/changes/${id}/apply`),
   sync: (id: string, mode: "merge" | "manual" | "agent") => req<{ change: Change }>("POST", `/changes/${id}/sync`, { mode }),
   ship: (id: string) => req<{ change: Change }>("POST", `/changes/${id}/ship`),
@@ -129,7 +145,8 @@ export const api = {
   resolveDisputes: (id: string, decision: "rewrite" | "keep", note: string) => req<Change>("POST", `/changes/${id}/disputes`, { decision, note }),
   sendReview: (id: string, note: string) => req<Change>("POST", `/changes/${id}/review`, { note }),
   openPr: (id: string) => req<{ url: string; created: boolean; change: Change }>("POST", `/changes/${id}/pr`),
-  deleteChange: (id: string, deleteBranch: boolean) => req("DELETE", `/changes/${id}?deleteBranch=${deleteBranch ? 1 : 0}`),
+  deleteChange: (id: string, o: { deleteBranch: boolean; removeSpec: boolean }) =>
+    req("DELETE", `/changes/${id}?deleteBranch=${o.deleteBranch ? 1 : 0}&removeSpec=${o.removeSpec ? 1 : 0}`),
   override: (id: string, text: string) => req("POST", `/decisions/${id}/override`, { text }),
   markReviewed: (id: string) => req<Decision>("POST", `/decisions/${id}/reviewed`),
   inbox: (projectId?: string) => req<Inbox>("GET", `/inbox${projectId ? `?${new URLSearchParams({ projectId })}` : ""}`),
@@ -159,13 +176,18 @@ export function useBoardStream() {
   }, [qc]);
 }
 
-/** Live event feed for a change, with replay. Invalidates detail queries as things happen. */
+/**
+ * Live event feed for a change, with replay, and what its agent is doing (undefined until the first message).
+ * Invalidates detail queries as things happen.
+ */
 export function useChangeStream(id: string) {
   const qc = useQueryClient();
   const [events, setEvents] = useState<AgentEvent[]>([]);
+  const [step, setStep] = useState<LastStep | null | undefined>(undefined);
   const lastId = useRef(0);
   useEffect(() => {
     setEvents([]);
+    setStep(undefined);
     lastId.current = 0;
     let es: EventSource | null = null;
     let timer: ReturnType<typeof setTimeout> | undefined;
@@ -187,7 +209,8 @@ export function useChangeStream(id: string) {
           timer ??= setTimeout(flush, 60);
           if (msg.event.kind === "status" || msg.event.kind === "test" || msg.event.kind === "warning")
             void qc.invalidateQueries({ queryKey: ["change", id] });
-        } else {
+        } else if (msg.type === "step") setStep(msg.step);
+        else {
           qc.setQueryData<ChangeDetail>(["change", id], (old) => (old ? { ...old, change: msg.change } : old));
           void qc.invalidateQueries({ queryKey: ["change", id] });
           void qc.invalidateQueries({ queryKey: ["docs", id] });
@@ -200,5 +223,5 @@ export function useChangeStream(id: string) {
       if (timer) clearTimeout(timer);
     };
   }, [id, qc]);
-  return events;
+  return { events, step };
 }

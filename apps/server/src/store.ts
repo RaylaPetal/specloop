@@ -3,6 +3,7 @@ import { nanoid } from "nanoid";
 import { EventEmitter } from "node:events";
 import {
   CHANGE_TYPES,
+  DEPTHS,
   deliveryOf,
   DEFAULT_PIPELINE,
   PipelineConfigSchema,
@@ -14,6 +15,7 @@ import {
   type CheckpointAnswer,
   type CheckpointKind,
   type Decision,
+  type Depth,
   type EventKind,
   type PhaseRun,
   type PipelineConfig,
@@ -34,6 +36,7 @@ const withPipeline = <T extends { pipeline: PipelineConfig | null }>(r: T): T =>
 const withType = <T extends { type: string }>(r: T): T & { type: Change["type"] } => ({
   ...r,
   type: (CHANGE_TYPES as readonly string[]).includes(r.type) ? (r.type as Change["type"]) : "feature",
+  ...("depth" in r ? { depth: (DEPTHS as readonly unknown[]).includes(r.depth) ? r.depth : "full" } : {}),
 });
 
 /** Projects saved before quality gates existed, or with a partial mode object: missing modes are blocking. */
@@ -72,12 +75,14 @@ export class Store {
     return p && toProject(p);
   }
   createProject(
-    p: Omit<Project, "id" | "createdAt" | "setup" | "lintCommand" | "typecheckCommand" | "gateModes" | "issueComments"> &
-      Partial<Pick<Project, "setup" | "lintCommand" | "typecheckCommand" | "gateModes" | "issueComments">>,
+    p: Omit<Project, "id" | "createdAt" | "setup" | "lintCommand" | "typecheckCommand" | "gateModes" | "issueComments" | "specsOnBase" | "agentProfiles"> &
+      Partial<Pick<Project, "setup" | "lintCommand" | "typecheckCommand" | "gateModes" | "issueComments" | "specsOnBase">>,
   ): Project {
     const row: Project = {
       ...p,
       issueComments: p.issueComments ?? false,
+      specsOnBase: p.specsOnBase ?? true,
+      agentProfiles: null,
       lintCommand: p.lintCommand ?? "",
       typecheckCommand: p.typecheckCommand ?? "",
       gateModes: { lint: p.gateModes?.lint ?? "blocking", typecheck: p.gateModes?.typecheck ?? "blocking" },
@@ -153,9 +158,15 @@ export class Store {
     const row = this.getChangeRow(id)!;
     this.db.update(changes).set({ state: { ...row.state, ...patch } }).where(eq(changes.id, id)).run();
   }
-  addUsage(id: string, u: { costUsd: number; tokensIn: number; tokensOut: number }) {
+  addUsage(id: string, u: { costUsd: number; tokensIn: number; tokensCached: number; tokensOut: number }) {
     const r = this.getChangeRow(id)!;
-    this.updateChange(id, { costUsd: r.costUsd + u.costUsd, tokensIn: r.tokensIn + u.tokensIn, tokensOut: r.tokensOut + u.tokensOut });
+    this.updateChange(id, {
+      costUsd: r.costUsd + u.costUsd,
+      tokensIn: r.tokensIn + u.tokensIn,
+      // Unknown stays unknown once runs that didn't record it are in the total.
+      tokensCached: r.tokensCached === null && r.tokensIn > 0 ? null : (r.tokensCached ?? 0) + u.tokensCached,
+      tokensOut: r.tokensOut + u.tokensOut,
+    });
   }
   deleteChange(id: string) {
     for (const t of [events, phaseRuns, testRuns, decisions, reviewComments, checkpoints] as const) this.db.delete(t).where(eq(t.changeId, id)).run();
@@ -195,9 +206,10 @@ export class Store {
   // ---- cost history
   /**
    * What one phase cost each finished change, run with this agent and model: one total per change (all its runs of
-   * that phase summed). In one project, or in all of them.
+   * that phase summed). In one project, or in all of them. A Quick change's proposal step writes the whole spec, so
+   * `propose` only counts changes of the same depth.
    */
-  phaseTotals(phase: string, agent: string, model: string, projectId?: string): number[] {
+  phaseTotals(phase: string, agent: string, model: string, projectId?: string, depth: Depth = "full"): number[] {
     const rows = this.db
       .select({ total: sql<number>`sum(${phaseRuns.costUsd})` })
       .from(phaseRuns)
@@ -208,6 +220,7 @@ export class Store {
           eq(phaseRuns.agent, agent),
           eq(phaseRuns.model, model),
           eq(changes.status, "done"),
+          phase === "propose" ? eq(changes.depth, depth) : undefined,
           projectId ? eq(changes.projectId, projectId) : undefined,
         ),
       )
@@ -346,8 +359,8 @@ export class Store {
   }
 
   // ---- phase runs
-  startRun(r: Omit<PhaseRun, "id" | "status" | "startedAt" | "endedAt" | "costUsd" | "tokensIn" | "tokensOut" | "output" | "error" | "sessionId" | "commit">): PhaseRun {
-    const row: PhaseRun = { ...r, id: nanoid(10), status: "running", startedAt: Date.now(), endedAt: null, costUsd: 0, tokensIn: 0, tokensOut: 0, output: null, error: "", sessionId: "", commit: "" };
+  startRun(r: Omit<PhaseRun, "id" | "status" | "startedAt" | "endedAt" | "costUsd" | "tokensIn" | "tokensCached" | "tokensOut" | "output" | "error" | "sessionId" | "commit">): PhaseRun {
+    const row: PhaseRun = { ...r, id: nanoid(10), status: "running", startedAt: Date.now(), endedAt: null, costUsd: 0, tokensIn: 0, tokensCached: 0, tokensOut: 0, output: null, error: "", sessionId: "", commit: "" };
     this.db.insert(phaseRuns).values(row).run();
     return row;
   }

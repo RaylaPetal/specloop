@@ -14,6 +14,7 @@ import type { Store } from "./store.js";
 const EVERY_MS = 2 * 60_000;
 const PR_EVERY_MS = 10 * 60_000;
 const ON_DEMAND_MS = 60_000;
+const TIDY_FOR_MS = 30 * 24 * 3_600_000;
 
 export class DeliveryWatcher {
   private timer: NodeJS.Timeout | null = null;
@@ -49,6 +50,8 @@ export class DeliveryWatcher {
       // Read again: the merge check may have shipped it or seen the PR closed.
       const now = this.store.getChange(c.id);
       if (now && this.watchingComments(now)) await this.checkComments(c.id);
+      // A merged pull request reaches the local base branch when the maintainer pulls, up to weeks later.
+      if (now?.specsOnBase && now.shippedAt && Date.now() - now.shippedAt < TIDY_FOR_MS) await this.engine.tidyBase(c.id);
     }
   }
 

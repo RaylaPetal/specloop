@@ -47,6 +47,7 @@ interface RunRow {
   status: string;
   costUsd: number;
   tokensIn: number;
+  tokensCached: number | null;
   tokensOut: number;
   startedAt: number;
   endedAt: number | null;
@@ -149,6 +150,7 @@ export function computeInsights(store: Store, filters: InsightsFilters, now = Da
           status: phaseRuns.status,
           costUsd: phaseRuns.costUsd,
           tokensIn: phaseRuns.tokensIn,
+          tokensCached: phaseRuns.tokensCached,
           tokensOut: phaseRuns.tokensOut,
           startedAt: phaseRuns.startedAt,
           endedAt: phaseRuns.endedAt,
@@ -197,6 +199,7 @@ export function computeInsights(store: Store, filters: InsightsFilters, now = Da
     cancelled: [...scope.values()].filter((c) => c.status === "cancelled" && inPeriod(c.updatedAt, from)).length,
     costUsd: sum(periodRuns.map((r) => r.costUsd)),
     tokensIn: sum(periodRuns.map((r) => r.tokensIn)),
+    tokensCached: periodRuns.some((r) => r.tokensCached === null && r.tokensIn > 0) ? null : sum(periodRuns.map((r) => r.tokensCached ?? 0)),
     tokensOut: sum(periodRuns.map((r) => r.tokensOut)),
     medianCostUsd: median(finished.map((c) => costOf.get(c.id)!)),
     medianDurationMs: median(finished.map((c) => finish.get(c.id)! - c.createdAt)),

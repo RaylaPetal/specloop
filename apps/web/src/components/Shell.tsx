@@ -1,6 +1,6 @@
 import { Link, Outlet } from "@tanstack/react-router";
 import { useQuery } from "@tanstack/react-query";
-import { Bell, BellOff, BookOpen, ChartColumn, FolderGit2, Inbox, LayoutGrid, SlidersHorizontal } from "lucide-react";
+import { Bell, BellOff, BookOpen, Bot, ChartColumn, FolderGit2, Inbox, LayoutGrid, SlidersHorizontal } from "lucide-react";
 import { api } from "../api";
 import { useChangeNotifications, useInbox } from "../notifications";
 import { AGENT_LABEL } from "./status";
@@ -22,6 +22,7 @@ const NAV = [
   { to: "/", label: "Changes", Icon: LayoutGrid },
   { to: "/insights", label: "Insights", Icon: ChartColumn },
   { to: "/specs", label: "Specs", Icon: BookOpen },
+  { to: "/agents", label: "Agents", Icon: Bot },
   { to: "/projects", label: "Projects", Icon: FolderGit2 },
   { to: "/settings", label: "Settings", Icon: SlidersHorizontal },
 ] as const;

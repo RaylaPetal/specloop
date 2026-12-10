@@ -36,10 +36,10 @@ export function DeliveryPill({ change }: { change: Pick<Change, "status" | "deli
 }
 
 /** Everything about a finished change's way into the base branch: PR, apply, shipped, the spec archive. */
-export function DeliveryBanner({ change, base, unpushed }: { change: Change; base: string; unpushed: boolean }) {
+export function DeliveryBanner({ change, base, unpushed, baseSpecCommits }: { change: Change; base: string; unpushed: boolean; baseSpecCommits: number }) {
   return (
     <>
-      {change.delivery === "shipped" ? <ShippedBanner change={change} base={base} /> : <ReadyBanner change={change} base={base} unpushed={unpushed} />}
+      {change.delivery === "shipped" ? <ShippedBanner change={change} base={base} /> : <ReadyBanner change={change} base={base} unpushed={unpushed} baseSpecCommits={baseSpecCommits} />}
       <SpecArchive change={change} />
     </>
   );
@@ -94,7 +94,7 @@ function ShippedBanner({ change, base }: { change: Change; base: string }) {
   );
 }
 
-function ReadyBanner({ change, base, unpushed }: { change: Change; base: string; unpushed: boolean }) {
+function ReadyBanner({ change, base, unpushed, baseSpecCommits }: { change: Change; base: string; unpushed: boolean; baseSpecCommits: number }) {
   const { put, refresh } = usePut(change.id);
   const pr = useMutation({ mutationFn: () => api.openPr(change.id), onSuccess: (r) => put(r.change), onSettled: refresh });
   const apply = useMutation({ mutationFn: () => api.applyToBase(change.id), onSuccess: (r) => put(r.change), onSettled: refresh });
@@ -150,6 +150,12 @@ function ReadyBanner({ change, base, unpushed }: { change: Change; base: string;
           {markShipped}
         </div>
       </div>
+      {baseSpecCommits > 0 && !change.prUrl && (
+        <p className="mt-2 rounded border border-wait/40 bg-sheet px-3 py-2 text-wait-ink">
+          Your local <code className="font-mono">{base}</code> has {baseSpecCommits} spec commit{baseSpecCommits === 1 ? "" : "s"} its remote doesn't. A pull request opened now may
+          include them; run <code className="font-mono">git push</code> on <code className="font-mono">{base}</code> first to keep them out.
+        </p>
+      )}
       {prClosed && <p className="mt-2 rounded border border-wait/40 bg-sheet px-3 py-2 text-wait-ink">The pull request was closed without merging. Push again to reopen work on it, or apply the change instead.</p>}
       {error && <p className="mt-2 whitespace-pre-wrap rounded border border-fail/40 bg-sheet px-3 py-2 text-fail">{error.message}</p>}
       {!change.prUrl ? (

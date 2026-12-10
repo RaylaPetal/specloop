@@ -1,8 +1,9 @@
-import { useEffect, useMemo, useRef, useState } from "react";
-import { PHASE_LABEL, type AgentEvent, type EventKind, type Phase, type PhaseRun } from "@specloop/shared";
-import { AlertTriangle, Brain, ChevronRight, CircleDot, FileCode2, FlaskConical, MessageSquareText, TerminalSquare, Wrench, XOctagon } from "lucide-react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { phaseLabel, type AgentEvent, type Change, type EventKind, type Phase, type PhaseRun } from "@specloop/shared";
+import { AlertTriangle, ArrowDownUp, Brain, ChevronRight, CircleDot, FileCode2, FlaskConical, Layers, MessageSquareText, TerminalSquare, Wrench, XOctagon } from "lucide-react";
+import { actionText, count, groupEvents, type FeedGroup, type FeedItem, type Order } from "../flow";
 import { AGENT_LABEL } from "./status";
-import { cn } from "./ui";
+import { cn, duration, money, tokenHint, tokenText } from "./ui";
 
 const ICON: Record<EventKind, { Icon: typeof Brain; cls: string }> = {
   status: { Icon: CircleDot, cls: "text-draft" },
@@ -15,6 +16,11 @@ const ICON: Record<EventKind, { Icon: typeof Brain; cls: string }> = {
   warning: { Icon: AlertTriangle, cls: "text-wait" },
   error: { Icon: XOctagon, cls: "text-fail" },
 };
+
+export function ActionIcon({ kind }: { kind: EventKind }) {
+  const { Icon } = ICON[kind];
+  return <Icon size={13} className="shrink-0 text-ink-faint" aria-hidden />;
+}
 
 const FILTERS = [
   { id: "all", label: "Everything", kinds: null },
@@ -43,8 +49,8 @@ function EventRow({ e }: { e: AgentEvent }) {
           onClick={() => long && setOpen(!open)}
           disabled={!long}
         >
-          {e.title}
-          {!open && long && mono && <span className="ml-2 font-mono text-xs text-ink-faint">{e.body.split("\n")[0].slice(0, 90)}</span>}
+          {e.kind === "command" ? actionText(e) : e.title}
+          {!open && long && mono && e.title !== "Bash" && <span className="ml-2 font-mono text-xs text-ink-faint">{e.body.split("\n")[0].slice(0, 90)}</span>}
         </button>
         {open && long && (
           <pre
@@ -62,102 +68,147 @@ function EventRow({ e }: { e: AgentEvent }) {
   );
 }
 
-const money = (n: number) => (n < 0.01 && n > 0 ? "<$0.01" : `$${n.toFixed(2)}`);
-const dur = (ms: number) => {
-  const sec = Math.round(ms / 1000);
-  return sec < 60 ? `${sec}s` : `${Math.floor(sec / 60)}m ${String(sec % 60).padStart(2, "0")}s`;
-};
-const tok = (n: number) => (n >= 1_000_000 ? `${(n / 1_000_000).toFixed(1)}M` : n >= 1000 ? `${Math.round(n / 1000)}k` : String(n));
+/** "12 commands, 3 files" in a row, opening to each of them. */
+function FoldRow({ item }: { item: Extract<FeedItem, { type: "fold" }> }) {
+  const [open, setOpen] = useState(false);
+  return (
+    <li>
+      <button onClick={() => setOpen(!open)} aria-expanded={open} className="grid w-full grid-cols-[3.6rem_1.25rem_1fr] gap-x-2 rounded py-1.5 text-left hover:bg-rule/30">
+        <span />
+        <Layers size={15} className="mt-0.5 text-ink-faint" aria-hidden />
+        <span className="flex min-w-0 items-baseline gap-2 text-sm text-ink-soft">
+          <ChevronRight size={13} className={cn("shrink-0 self-center text-ink-faint transition-transform motion-reduce:transition-none", open && "rotate-90")} />
+          {item.text}
+        </span>
+      </button>
+      {open && (
+        <ul className="ml-[4.6rem] border-l border-rule">
+          {item.events.map((e) => (
+            <EventRow key={e.id} e={e} />
+          ))}
+        </ul>
+      )}
+    </li>
+  );
+}
 
-/**
- * One phase run's events. Finished runs fold into a single line with their cost so a long change stays readable;
- * the running one, failed ones and the latest stay open.
- */
-function PhaseGroup({ run, items, last, filtered }: { run: PhaseRun | undefined; items: AgentEvent[]; last: boolean; filtered: boolean }) {
+/** One run of a step: a line with its time and cost, opening to what happened. */
+function RunGroup({ change, group, open, onToggle }: { change: Change; group: FeedGroup; open: boolean; onToggle: () => void }) {
+  const { run, items, actions } = group;
   const finished = !!run && run.status !== "running";
-  const [open, setOpen] = useState(!finished || last || run?.status === "failed");
-  const show = open || filtered || !run;
-  const steps = items.filter((e) => e.kind === "command" || e.kind === "tool" || e.kind === "file").length;
-  const summary = finished ? items.find((e) => e.kind === "status" && e.title.endsWith("finished"))?.body : "";
+  const summary = finished ? items.find((i) => i.type === "event" && i.event.kind === "status" && i.event.title.endsWith("finished")) : undefined;
   return (
     <section className="mb-1">
       {run && (
         <h4 className="sticky top-0 z-10 -mx-3 mb-0.5 border-b border-rule/70 bg-sheet/95 backdrop-blur">
-          <button onClick={() => setOpen(!open)} className="flex w-full items-baseline gap-2 px-4 py-1.5 text-left text-sm hover:bg-rule/30" aria-expanded={show}>
-            <ChevronRight size={14} className={cn("shrink-0 self-center text-ink-faint transition-transform", show && "rotate-90")} />
-            <span className="shrink-0 font-semibold">{run.phase === "tests" && run.agent === "system" ? "Red-before-green check" : PHASE_LABEL[run.phase as Phase]}</span>
+          <button onClick={onToggle} className="flex w-full items-baseline gap-2 px-4 py-1.5 text-left text-sm hover:bg-rule/30" aria-expanded={open}>
+            <ChevronRight size={14} className={cn("shrink-0 self-center text-ink-faint transition-transform motion-reduce:transition-none", open && "rotate-90")} />
+            <span className="shrink-0 font-semibold">{run.phase === "tests" && run.agent === "system" ? "Red-before-green check" : phaseLabel(change, run.phase as Phase)}</span>
             {run.iteration > 0 && (run.phase === "implement" || run.phase === "verify" || run.phase === "review") && <span className="shrink-0 text-ink-soft">round {run.iteration}</span>}
             {run.status === "running" && <span className="text-xs text-draft">running</span>}
             {run.status === "failed" && <span className="text-xs text-fail">failed</span>}
-            {!show && summary && <span className="min-w-0 truncate text-xs text-ink-soft">{summary}</span>}
+            {!open && summary?.type === "event" && <span className="min-w-0 truncate text-xs text-ink-soft">{summary.event.body}</span>}
             <span className="ml-auto flex shrink-0 items-baseline gap-3 text-xs text-ink-faint tabular-nums">
-              {finished && run.endedAt && <span>{dur(run.endedAt - run.startedAt)}</span>}
-              {steps > 0 && <span>{steps} steps</span>}
-              {run.tokensIn > 0 && <span title="Tokens in / out">{tok(run.tokensIn)} / {tok(run.tokensOut)}</span>}
+              {finished && run.endedAt && <span>{duration(run.endedAt - run.startedAt)}</span>}
+              {actions > 0 && <span>{count(actions, "action")}</span>}
+              {run.tokensIn > 0 && <span className="hidden lg:inline" title={tokenHint(run)}>{tokenText(run)}</span>}
               {run.costUsd > 0 && <span className={cn("font-medium", run.costUsd >= 2 ? "text-wait" : "text-ink-soft")}>{money(run.costUsd)}</span>}
-              <span>{`${AGENT_LABEL[run.agent]}${run.model ? ` ${run.model}` : ""}${run.effort ? `, ${run.effort}` : ""}`}</span>
+              <span className="hidden sm:inline">{`${AGENT_LABEL[run.agent]}${run.model ? ` ${run.model}` : ""}${run.effort ? `, ${run.effort}` : ""}`}</span>
             </span>
           </button>
         </h4>
       )}
-      {show && (
+      {(open || !run) && (
         <ul>
-          {items.map((e) => (
-            <EventRow key={e.id} e={e} />
-          ))}
+          {items.map((i) => (i.type === "fold" ? <FoldRow key={i.key} item={i} /> : <EventRow key={i.key} e={i.event} />))}
         </ul>
       )}
     </section>
   );
 }
 
-export function EventFeed({ events, runs }: { events: AgentEvent[]; runs: PhaseRun[] }) {
+const ORDER_KEY = "specloop.activity.order";
+
+/** Everything the change's runs did, one group per run. `phase` shows only that step's. */
+export function EventFeed({ change, events, runs, phase, onShowAll }: { change: Change; events: AgentEvent[]; runs: PhaseRun[]; phase: Phase | null; onShowAll: () => void }) {
   const [filter, setFilter] = useState<(typeof FILTERS)[number]["id"]>("all");
+  const [order, setOrder] = useState<Order>(() => (localStorage.getItem(ORDER_KEY) === "oldest" ? "oldest" : "newest"));
+  // Groups opened or closed by hand; the others follow the run going on.
+  const [chosen, setChosen] = useState<Record<string, boolean>>({});
   const box = useRef<HTMLDivElement>(null);
   const stick = useRef(true);
-  const runById = useMemo(() => new Map(runs.map((r) => [r.id, r])), [runs]);
+  // Scrolled away from the newest: what is being read stays where it is.
+  const reading = useRef(false);
+  const openGroups = useRef(new Set<string>());
+  const heightBefore = box.current?.scrollHeight ?? 0;
 
-  const shown = useMemo(() => {
-    const f = FILTERS.find((x) => x.id === filter)!;
-    return f.kinds ? events.filter((e) => (f.kinds as readonly string[]).includes(e.kind)) : events;
-  }, [events, filter]);
+  const groups = useMemo(() => {
+    const kinds = FILTERS.find((x) => x.id === filter)!.kinds;
+    return groupEvents(events, runs, { order, kinds, phase, folds: filter !== "work" });
+  }, [events, runs, filter, order, phase]);
 
+  useLayoutEffect(() => {
+    const el = box.current;
+    if (!el) return;
+    if (order === "oldest") {
+      if (stick.current) el.scrollTop = el.scrollHeight;
+    } else if (reading.current) el.scrollTop += el.scrollHeight - heightBefore; // New rows come in above.
+  }, [events, runs]);
+  // Another order, filter or step starts at its beginning.
   useEffect(() => {
     const el = box.current;
-    if (el && stick.current) el.scrollTop = el.scrollHeight;
-  }, [shown.length]);
+    if (!el) return;
+    el.scrollTop = order === "oldest" ? el.scrollHeight : 0;
+    stick.current = true;
+    reading.current = false;
+  }, [order, filter, phase]);
 
-  const groups: { run: PhaseRun | undefined; items: AgentEvent[] }[] = [];
-  for (const e of shown) {
-    const last = groups[groups.length - 1];
-    if (last && last.run?.id === (e.phaseRunId ?? undefined)) last.items.push(e);
-    else groups.push({ run: e.phaseRunId ? runById.get(e.phaseRunId) : undefined, items: [e] });
-  }
+  const swap = () => {
+    const next = order === "newest" ? "oldest" : "newest";
+    localStorage.setItem(ORDER_KEY, next);
+    setOrder(next);
+  };
+
+  // The run being read doesn't fold away when the next one starts.
+  const isOpen = (g: FeedGroup) => chosen[g.key] ?? (g.latest || g.run?.status === "running" || filter !== "all" || (reading.current && openGroups.current.has(g.key)));
+  const open = new Set(groups.filter(isOpen).map((g) => g.key));
+  useEffect(() => void (openGroups.current = open));
 
   return (
     <div className="flex h-full min-h-0 flex-col">
-      <div className="flex flex-wrap gap-1 border-b border-rule px-4 py-2">
+      <div className="flex flex-wrap items-center gap-1 border-b border-rule px-4 py-2">
         {FILTERS.map((f) => (
           <button
             key={f.id}
             onClick={() => setFilter(f.id)}
+            aria-pressed={filter === f.id}
             className={cn("rounded-full px-2.5 py-0.5 text-xs", filter === f.id ? "bg-ink text-sheet" : "text-ink-soft hover:bg-rule/60")}
           >
             {f.label}
           </button>
         ))}
+        <button onClick={swap} className="ml-auto inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-xs text-ink-soft hover:bg-rule/60" title="Change the order">
+          <ArrowDownUp size={12} aria-hidden /> {order === "newest" ? "Newest first" : "Oldest first"}
+        </button>
       </div>
+      {phase && (
+        <p className="flex items-center gap-2 border-b border-rule bg-draft-soft/60 px-4 py-1.5 text-xs">
+          <span>Only <b className="font-semibold">{phaseLabel(change, phase)}</b></span>
+          <button onClick={onShowAll} className="text-draft hover:underline">Show all</button>
+        </p>
+      )}
       <div
         ref={box}
         onScroll={(e) => {
           const el = e.currentTarget;
           stick.current = el.scrollHeight - el.scrollTop - el.clientHeight < 40;
+          reading.current = order === "newest" && el.scrollTop > 0;
         }}
-        className="min-h-0 flex-1 overflow-y-auto px-3 py-2"
+        className="min-h-0 flex-1 overflow-y-auto px-3 py-2 [overflow-anchor:none]"
       >
-        {!shown.length && <p className="px-2 py-8 text-center text-sm text-ink-faint">Nothing here yet. Agent activity streams in as it happens.</p>}
-        {groups.map((g, i) => (
-          <PhaseGroup key={i} run={g.run} items={g.items} last={i === groups.length - 1} filtered={filter !== "all"} />
+        {!groups.length && <p className="px-2 py-8 text-center text-sm text-ink-faint">{events.length ? "Nothing of this kind." : "Nothing here yet. Agent activity streams in as it happens."}</p>}
+        {groups.map((g) => (
+          <RunGroup key={g.key} change={change} group={g} open={open.has(g.key)} onToggle={() => setChosen((c) => ({ ...c, [g.key]: !open.has(g.key) }))} />
         ))}
       </div>
     </div>

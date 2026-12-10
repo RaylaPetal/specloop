@@ -20,6 +20,21 @@ export async function unpushed(change: Change, repo: string): Promise<boolean> {
   return up.code === 0 && head.code === 0 && up.stdout.trim() !== head.stdout.trim();
 }
 
+/**
+ * Commits of the local base branch that its remote doesn't have and that only touch `openspec/changes/`. They would be
+ * part of a pull request opened now. 0 without a remote copy of the base branch.
+ */
+export async function baseSpecCommits(project: Project): Promise<number> {
+  const repo = project.repoPath;
+  const base = project.baseBranch;
+  let up = "";
+  for (const ref of [`${base}@{upstream}`, `refs/remotes/origin/${base}`]) up ||= await git(repo, ["rev-parse", "--verify", "--quiet", ref]).catch(() => "");
+  if (!up) return 0;
+  const commits = async (...paths: string[]) => (await git(repo, ["rev-list", `${up}..${base}`, "--", ...paths])).split("\n").filter(Boolean);
+  const [specs, other] = await Promise.all([commits("openspec/changes"), commits(".", ":(exclude)openspec/changes")]);
+  return specs.filter((c) => !other.includes(c)).length;
+}
+
 export async function behindBase(change: Change, project: Project): Promise<Behind | null> {
   if (!change.branch || change.delivery === "shipped" || change.status === "cancelled") return null;
   const repo = project.repoPath;
@@ -31,7 +46,8 @@ export async function behindBase(change: Change, project: Project): Promise<Behi
   const key = `${baseHead}:${branchHead}`;
   const hit = cache.get(key);
   if (hit) return hit;
-  const count = Number(await git(repo, ["rev-list", "--count", `${branchHead}..${baseHead}`]));
+  // Commits that only touch OpenSpec changes (other changes being planned on the base branch) don't make it outdated.
+  const count = Number(await git(repo, ["rev-list", "--count", `${branchHead}..${baseHead}`, "--", ".", ":(exclude)openspec/changes"]));
   let conflicts: string[] = [];
   if (count > 0) {
     // Exit 1 means conflicts: the tree id, then the conflicting paths, one per line.

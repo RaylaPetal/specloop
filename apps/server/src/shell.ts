@@ -233,8 +233,22 @@ const gitEnv = (): NodeJS.ProcessEnv => {
 };
 
 /** Run git with argv (no shell interpolation). Throws on non-zero exit. */
-export function git(cwd: string, args: string[], timeoutMs?: number): Promise<string> {
-  return exec("git", [...GIT_ARGS, ...args], { cwd, timeoutMs, env: gitEnv() });
+export function git(cwd: string, args: string[], timeoutMs?: number, env?: NodeJS.ProcessEnv): Promise<string> {
+  return exec("git", [...GIT_ARGS, ...args], { cwd, timeoutMs, env: { ...gitEnv(), ...env } });
+}
+
+/** The repository's worktrees, the main checkout included, with the branch each has checked out ("" when detached). */
+export async function worktreesOf(repo: string): Promise<{ path: string; branch: string }[]> {
+  const list = await git(repo, ["worktree", "list", "--porcelain"]);
+  return list.split("\n\n").flatMap((block) => {
+    const path = block.match(/^worktree (.+)$/m)?.[1];
+    return path ? [{ path, branch: block.match(/^branch refs\/heads\/(.+)$/m)?.[1] ?? "" }] : [];
+  });
+}
+
+/** Worktree that has `branch` checked out, if any (the main checkout counts). */
+export async function checkoutOf(repo: string, branch: string): Promise<string | null> {
+  return (await worktreesOf(repo)).find((w) => w.branch === branch)?.path ?? null;
 }
 
 /** Run git with argv and report its exit code instead of throwing (for commands whose exit code is the answer). */

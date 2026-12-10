@@ -24,7 +24,7 @@ export function Projects() {
       <header className="mb-6 flex flex-wrap items-end justify-between gap-x-6 gap-y-3">
         <div className="min-w-0">
           <h1 className="text-2xl font-bold tracking-tight">Projects</h1>
-          <p className="text-sm text-ink-soft">Local git repositories the agents work in. Each change gets its own worktree, so your checkout is never touched.</p>
+          <p className="text-sm text-ink-soft">Local git repositories the agents work in. Each change gets its own worktree, and only its spec is committed to your base branch.</p>
         </div>
         <div className="flex gap-2">
           <DemoButton />
@@ -195,8 +195,8 @@ function EditProjectDialog({ project, onClose }: { project: Project; onClose: ()
 
   const save = useMutation({
     mutationFn: () => {
-      const { name, baseBranch, setupCommand, testCommand, junitPath, lintCommand, typecheckCommand, gateModes, notes, pipeline, issueComments } = f;
-      return api.updateProject(project.id, { name, baseBranch, setupCommand, testCommand, junitPath, lintCommand, typecheckCommand, gateModes, notes, pipeline, issueComments, extraRepos: extra.split("\n").map((s) => s.trim()).filter(Boolean) });
+      const { name, baseBranch, setupCommand, testCommand, junitPath, lintCommand, typecheckCommand, gateModes, notes, pipeline, issueComments, specsOnBase } = f;
+      return api.updateProject(project.id, { name, baseBranch, setupCommand, testCommand, junitPath, lintCommand, typecheckCommand, gateModes, notes, pipeline, issueComments, specsOnBase, extraRepos: extra.split("\n").map((s) => s.trim()).filter(Boolean) });
     },
     onSuccess: () => {
       void qc.invalidateQueries({ queryKey: ["projects"] });
@@ -247,6 +247,16 @@ function EditProjectDialog({ project, onClose }: { project: Project; onClose: ()
           <span>
             <span className="block font-medium">Issue comments</span>
             <span className="block text-xs text-ink-faint">Comment on the linked GitHub issue when a change starts and when its PR opens</span>
+          </span>
+        </label>
+
+        <label className="flex items-start gap-2 text-sm">
+          <input type="checkbox" className="mt-1 accent-draft" checked={f.specsOnBase} onChange={(e) => set("specsOnBase", e.target.checked)} />
+          <span>
+            <span className="block font-medium">Keep specs on {f.baseBranch || "the base branch"}</span>
+            <span className="block text-xs text-ink-faint">
+              New changes commit their proposal, specs and tasks to your local {f.baseBranch || "base branch"} (never pushed), and only the code goes on a branch. Off: everything stays on the change's branch
+            </span>
           </span>
         </label>
 

@@ -19,15 +19,21 @@ const docLabel = (f: string) => {
   return f.replace(/\.md$/, "").replace(/^./, (c) => c.toUpperCase());
 };
 
-export function SpecDocs({ changeId }: { changeId: string }) {
+/** `initial` is the document to open first, e.g. `tasks.md`. */
+export function SpecDocs({ changeId, initial }: { changeId: string; initial?: string }) {
   const { data } = useQuery({ queryKey: ["docs", changeId], queryFn: () => api.docs(changeId) });
-  // The server already orders them the way OpenSpec builds them: proposal, specs, design, tasks.
-  const files = Object.keys(data ?? {});
-  const [tab, setTab] = useState<string | null>(null);
-  const active = tab && files.includes(tab) ? tab : files[0];
-  const rendered = useMemo(() => (active && data ? (marked.parse(data[active], { async: false }) as string) : ""), [active, data]);
+  return <DocTabs docs={data ?? {}} initial={initial} empty="The OpenSpec proposal, specs, design and tasks appear here as each phase finishes." />;
+}
 
-  if (!files.length) return <Empty title="No spec documents yet">The OpenSpec proposal, specs, design and tasks appear here as each phase finishes.</Empty>;
+/** A change's documents as tabs. */
+export function DocTabs({ docs: data, empty, initial }: { docs: Record<string, string>; empty: string; initial?: string }) {
+  // The server already orders them the way OpenSpec builds them: proposal, specs, design, tasks.
+  const files = Object.keys(data);
+  const [tab, setTab] = useState<string | null>(initial ?? null);
+  const active = tab && files.includes(tab) ? tab : files[0];
+  const rendered = useMemo(() => (active ? (marked.parse(data[active], { async: false }) as string) : ""), [active, data]);
+
+  if (!files.length) return <Empty title="No spec documents yet">{empty}</Empty>;
   return (
     <div>
       <div className="mb-5 flex flex-wrap items-center gap-1 border-b border-rule">
@@ -37,7 +43,7 @@ export function SpecDocs({ changeId }: { changeId: string }) {
           </button>
         ))}
       </div>
-      {/* Content comes from files the agents wrote in a local worktree the user owns. */}
+      {/* Content comes from files in a local repository the user owns. */}
       <article className="doc" dangerouslySetInnerHTML={{ __html: rendered }} />
     </div>
   );

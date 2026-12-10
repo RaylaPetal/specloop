@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react";
 import { Link, useNavigate } from "@tanstack/react-router";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { CHANGE_TYPE_PRESETS, changePhases, gateOf, needsReview, PHASE_LABEL, PIPELINE, type Change, type ChangeLink, type Phase } from "@specloop/shared";
+import { CHANGE_TYPE_PRESETS, changePhases, gateOf, isPlanning, needsReview, phaseLabel, PIPELINE, type Change, type ChangeLink, type Phase } from "@specloop/shared";
 import { ArrowLeft, Check, CornerDownRight, GitBranchPlus, Github, Pause, Play, RotateCcw, Trash2, X } from "lucide-react";
 import { api, useChangeStream } from "../api";
 import { Checkpoint } from "../components/Checkpoint";
@@ -11,14 +11,16 @@ import { ChangeSummary } from "../components/Summary";
 import { Decisions, DiffView, SpecDocs } from "../components/DocViews";
 import { EventFeed } from "../components/EventFeed";
 import { OpenButton } from "../components/OpenButton";
-import { PipelineStrip } from "../components/PipelineStrip";
+import { FlowChart } from "../components/FlowChart";
+import { NowPanel } from "../components/NowPanel";
+import { flowOf } from "../flow";
 import { StatusPill } from "../components/status";
-import { TypeBadge } from "../components/ChangeType";
+import { DepthBadge, TypeBadge } from "../components/ChangeType";
 import { DeliveryPill } from "../components/Delivery";
 import { NewChangeDialog } from "./Board";
 import { usePaletteActions } from "../components/Keys";
 import { TestMatrix } from "../components/TestMatrix";
-import { Button, cn, Dialog, duration, money, Select, Textarea, tokens } from "../components/ui";
+import { Button, cn, Dialog, duration, money, Select, Textarea, tokenHint, tokenText } from "../components/ui";
 
 const TABS = ["Activity", "Spec", "Tests", "Code changes", "Decisions"] as const;
 export type Tab = (typeof TABS)[number];
@@ -30,12 +32,15 @@ export function changeSearch(s: Record<string, unknown>): { tab?: Tab } {
 
 export function ChangePage({ id, initialTab }: { id: string; initialTab?: Tab }) {
   const qc = useQueryClient();
-  const nav = useNavigate();
-  const events = useChangeStream(id);
+  const { events, step: liveStep } = useChangeStream(id);
   const { data, error } = useQuery({ queryKey: ["change", id], queryFn: () => api.change(id) });
   const [tab, setTab] = useState<Tab>(initialTab ?? "Activity");
+  // Chosen in the flow: Activity shows only this step.
+  const [only, setOnly] = useState<Phase | null>(null);
+  const [doc, setDoc] = useState<string | undefined>();
   const [retryOpen, setRetryOpen] = useState(false);
   const [delOpen, setDelOpen] = useState(false);
+  const [stopOpen, setStopOpen] = useState(false);
   const [followOpen, setFollowOpen] = useState(false);
   const [now, setNow] = useState(Date.now());
 
@@ -46,6 +51,13 @@ export function ChangePage({ id, initialTab }: { id: string; initialTab?: Tab })
     return () => clearInterval(t);
   }, [running]);
 
+  // Tasks get ticked in a file, which sends no event of its own.
+  useEffect(() => {
+    if (data?.change.status !== "running") return;
+    const t = setInterval(() => void qc.invalidateQueries({ queryKey: ["change", id] }), 10_000);
+    return () => clearInterval(t);
+  }, [data?.change.status, id, qc]);
+
   const act = useMutation({
     mutationFn: (a: "pause" | "resume" | "cancel" | "approve") => api.action(id, a),
     onSettled: () => qc.invalidateQueries({ queryKey: ["change", id] }),
@@ -54,6 +66,10 @@ export function ChangePage({ id, initialTab }: { id: string; initialTab?: Tab })
     mutationFn: () => api.continueAsFeature(id, ""),
     onSettled: () => qc.invalidateQueries({ queryKey: ["change", id] }),
   });
+
+  // A change with documents on the base branch asks what to do with them.
+  const published = !!data && data.change.specsOnBase && !!data.change.worktreePath && data.change.delivery !== "shipped";
+  const stop = () => (published ? setStopOpen(true) : act.mutate("cancel"));
 
   // What the command palette offers for this change right now.
   const st = data?.change.status;
@@ -64,10 +80,10 @@ export function ChangePage({ id, initialTab }: { id: string; initialTab?: Tab })
     !data
       ? []
       : [
-          ...(g === "proposal" ? [{ id: "approve", label: "Accept the proposal", run: () => act.mutate("approve") }] : []),
+          ...(g === "proposal" ? [{ id: "approve", label: data.change.depth === "quick" ? "Accept the spec" : "Accept the proposal", run: () => act.mutate("approve") }] : []),
           ...(g === "tasks" ? [{ id: "approve", label: "Approve spec", run: () => act.mutate("approve") }] : []),
           ...(g === "sync" ? [{ id: "approve", label: "Resolved, continue the sync", run: () => act.mutate("approve") }] : []),
-          ...(running ? [{ id: "pause", label: "Pause", run: () => act.mutate("pause") }, { id: "cancel", label: "Stop", run: () => act.mutate("cancel") }] : []),
+          ...(running ? [{ id: "pause", label: "Pause", run: () => act.mutate("pause") }, { id: "cancel", label: "Stop", run: stop }] : []),
           ...(st && ["paused", "needs_attention", "failed", "cancelled"].includes(st) ? [{ id: "resume", label: "Resume", run: () => act.mutate("resume") }] : []),
           ...(st === "done" && delivers ? [{ id: "follow", label: "Follow up on this change", run: () => setFollowOpen(true) }] : []),
           ...(st === "done" && !delivers ? [{ id: "continue", label: "Continue as feature", run: () => continueAsFeature.mutate() }] : []),
@@ -91,6 +107,12 @@ export function ChangePage({ id, initialTab }: { id: string; initialTab?: Tab })
   const end = running ? now : change.updatedAt;
   const s = change.status;
   const gate = gateOf(change);
+  // The stream is ahead of the page's data, except after it was interrupted.
+  const step = liveStep === undefined || (liveStep && data.lastStep && data.lastStep.at > liveStep.at) ? data.lastStep : liveStep;
+  const openTab = (t: Tab, file?: string) => {
+    setDoc(file);
+    setTab(t);
+  };
 
   return (
     <div className="flex min-h-full flex-col px-4 py-6 sm:px-8">
@@ -104,9 +126,17 @@ export function ChangePage({ id, initialTab }: { id: string; initialTab?: Tab })
             <h1 className="text-2xl font-bold tracking-tight">{change.title}</h1>
             <StatusPill status={s} />
             <TypeBadge type={change.type} />
+            <DepthBadge depth={change.depth} />
           </div>
           <p className="mt-1 text-sm text-ink-soft">
-            {project.name}, branch <code className="font-mono text-[13px]">{change.branch || "…"}</code>
+            {project.name},{" "}
+            {isPlanning(change) ? (
+              <span title={`The spec is committed to ${project.baseBranch}. The change gets its own branch when the acceptance tests start.`}>
+                planning on <code className="font-mono text-[13px]">{project.baseBranch}</code>
+              </span>
+            ) : (
+              <>branch <code className="font-mono text-[13px]">{change.branch || "…"}</code></>
+            )}
             {change.issueNumber != null && (
               <>
                 {", "}
@@ -144,7 +174,7 @@ export function ChangePage({ id, initialTab }: { id: string; initialTab?: Tab })
           </Button>
           <OpenButton target={{ changeId: id }} disabled={!change.worktreePath} title={change.worktreePath} />
           {running ? (
-            <Button variant="danger" onClick={() => act.mutate("cancel")}>
+            <Button variant="danger" onClick={stop}>
               <X size={15} /> Stop
             </Button>
           ) : (
@@ -164,29 +194,47 @@ export function ChangePage({ id, initialTab }: { id: string; initialTab?: Tab })
           {gate === "tasks" && <p className="mt-1 opacity-80">Read the Spec tab, override any decision you disagree with, then approve.</p>}
         </div>
       )}
-      {s === "done" && delivers && <DeliveryBanner change={change} base={project.baseBranch} unpushed={data.unpushed} />}
+      {s === "done" && delivers && <DeliveryBanner change={change} base={project.baseBranch} unpushed={data.unpushed} baseSpecCommits={data.baseSpecCommits} />}
       {delivers && <SyncBanner detail={data} />}
       {s === "done" && delivers && <ChangeSummary detail={data} onOpenTab={setTab} />}
 
-      {/* Stays in view while the page scrolls. */}
-      <section className="sticky top-0 z-20 -mx-4 mb-4 flex items-center gap-6 border-y border-rule bg-sheet/95 px-4 backdrop-blur sm:-mx-8 sm:px-8">
-        <div className="min-w-0 flex-1 overflow-x-auto"><PipelineStrip change={change} /></div>
-        <dl className="hidden shrink-0 items-center gap-4 text-xs text-ink-soft 2xl:flex">
-          <Stat label="Cost" value={change.costUsd ? money(change.costUsd) : "n/a"} />
-          <Stat label="Tokens" value={`${tokens(change.tokensIn)} / ${tokens(change.tokensOut)}`} />
-          <Stat label="Elapsed" value={duration(end - change.createdAt)} />
-          <Stat label="Test runs" value={String(testRuns.length)} />
-        </dl>
+      <section aria-label="Progress" className="mb-4 rounded-xl border border-rule bg-sheet px-4 py-3">
+        <FlowChart
+          flow={flowOf(data, now)}
+          selected={only}
+          onSelect={(p) => {
+            setOnly(p);
+            if (p) openTab("Activity");
+          }}
+        />
+        <div className="mt-3 flex flex-wrap items-center gap-x-4 gap-y-1 text-xs text-ink-soft">
+          {data.taskProgress && (
+            <button onClick={() => openTab("Spec", "tasks.md")} className="flex items-center gap-2 text-draft hover:underline" title="Open the task list">
+              <span className="h-1.5 w-20 overflow-hidden rounded-full bg-rule" aria-hidden>
+                <span className="block h-full rounded-full bg-draft" style={{ width: `${(100 * data.taskProgress.done) / data.taskProgress.total}%` }} />
+              </span>
+              <span className="tabular-nums">{data.taskProgress.done} of {data.taskProgress.total} tasks</span>
+            </button>
+          )}
+          <dl className="flex flex-wrap items-center gap-x-4 gap-y-1">
+            <Stat label="Cost" value={change.costUsd ? money(change.costUsd) : "n/a"} />
+            <Stat label="Tokens" value={tokenText(change)} title={tokenHint(change)} />
+            <Stat label="Elapsed" value={duration(end - change.createdAt)} />
+            <Stat label="Test runs" value={String(testRuns.length)} />
+          </dl>
+        </div>
       </section>
+
+      {s === "running" && <NowPanel change={change} runs={runs} events={events} step={step} tasks={data.taskProgress} now={now} />}
 
       <Checkpoint detail={data} onOpenTab={setTab} />
 
       <div className="flex min-h-[32rem] flex-1 flex-col rounded-xl border border-rule bg-sheet">
-        <nav className="flex gap-1 border-b border-rule px-3">
+        <nav className="flex flex-wrap gap-x-1 border-b border-rule px-3">
           {TABS.map((t) => (
             <button
               key={t}
-              onClick={() => setTab(t)}
+              onClick={() => openTab(t)}
               className={cn("-mb-px flex items-center gap-1.5 border-b-2 px-3 py-2.5 text-sm", t === tab ? "border-draft font-medium text-ink" : "border-transparent text-ink-soft hover:text-ink")}
             >
               {t}
@@ -200,8 +248,8 @@ export function ChangePage({ id, initialTab }: { id: string; initialTab?: Tab })
           ))}
         </nav>
         <div className={cn("min-h-0 flex-1", tab === "Activity" ? "flex flex-col" : "overflow-y-auto p-5")}>
-          {tab === "Activity" && <div className="h-[60vh] min-h-0 flex-1"><EventFeed events={events} runs={runs} /></div>}
-          {tab === "Spec" && <SpecDocs changeId={id} />}
+          {tab === "Activity" && <div className="h-[max(28rem,70vh)]"><EventFeed change={change} events={events} runs={runs} phase={only} onShowAll={() => setOnly(null)} /></div>}
+          {tab === "Spec" && <SpecDocs key={doc} changeId={id} initial={doc} />}
           {tab === "Tests" && <TestMatrix runs={testRuns} lockedFiles={data.lockedFiles} testLabels={data.testLabels} phaseRuns={runs} change={change} />}
           {tab === "Code changes" && <DiffView changeId={id} runs={runs} change={data.change} />}
           {tab === "Decisions" && <Decisions decisions={decisions} changeId={id} />}
@@ -210,35 +258,73 @@ export function ChangePage({ id, initialTab }: { id: string; initialTab?: Tab })
 
       {followOpen && <NewChangeDialog open onClose={() => setFollowOpen(false)} project={project} parent={change} />}
       <RetryDialog open={retryOpen} onClose={() => setRetryOpen(false)} id={id} current={change.phase} change={change} />
-      <Dialog open={delOpen} onClose={() => setDelOpen(false)} title="Delete this change?">
-        <p className="text-sm text-ink-soft">This removes its worktree and history from Specloop.</p>
-        <div className="mt-5 flex justify-end gap-2">
-          <Button
-            onClick={async () => {
-              await api.deleteChange(id, false);
-              void nav({ to: "/" });
-            }}
-          >
-            Delete, keep branch
-          </Button>
-          <Button
-            variant="danger"
-            onClick={async () => {
-              await api.deleteChange(id, true);
-              void nav({ to: "/" });
-            }}
-          >
-            Delete with branch
-          </Button>
-        </div>
-      </Dialog>
+      {delOpen && <DeleteDialog onClose={() => setDelOpen(false)} change={change} base={project.baseBranch} published={published} />}
+      {stopOpen && <StopDialog onClose={() => setStopOpen(false)} change={change} base={project.baseBranch} />}
     </div>
   );
 }
 
-function Stat({ label, value }: { label: string; value: string }) {
+function RemoveSpec({ change, base, checked, onChange }: { change: Change; base: string; checked: boolean; onChange: (v: boolean) => void }) {
   return (
-    <div className="flex items-baseline gap-1.5 whitespace-nowrap">
+    <label className="mt-4 flex cursor-pointer items-start gap-2 text-sm">
+      <input type="checkbox" className="mt-1 accent-draft" checked={checked} onChange={(e) => onChange(e.target.checked)} />
+      <span>
+        <span className="block font-medium">Also remove its spec from {base}</span>
+        <span className="block text-xs text-ink-faint">
+          A commit on your local {base} that deletes only <code className="font-mono">openspec/changes/{change.slug}</code>
+        </span>
+      </span>
+    </label>
+  );
+}
+
+function DeleteDialog({ onClose, change, base, published }: { onClose: () => void; change: Change; base: string; published: boolean }) {
+  const nav = useNavigate();
+  const [removeSpec, setRemoveSpec] = useState(false);
+  const del = useMutation({ mutationFn: (deleteBranch: boolean) => api.deleteChange(change.id, { deleteBranch, removeSpec }), onSuccess: () => void nav({ to: "/" }) });
+  return (
+    <Dialog open onClose={onClose} title="Delete this change?">
+      <p className="text-sm text-ink-soft">This removes its worktree and history from Specloop.</p>
+      {published && <RemoveSpec change={change} base={base} checked={removeSpec} onChange={setRemoveSpec} />}
+      {del.error && <p role="alert" className="mt-3 text-sm text-fail">{del.error.message}</p>}
+      <div className="mt-5 flex justify-end gap-2">
+        {change.branch ? (
+          <>
+            <Button onClick={() => del.mutate(false)} disabled={del.isPending}>Delete, keep branch</Button>
+            <Button variant="danger" onClick={() => del.mutate(true)} disabled={del.isPending}>Delete with branch</Button>
+          </>
+        ) : (
+          <Button variant="danger" onClick={() => del.mutate(false)} disabled={del.isPending}>Delete</Button>
+        )}
+      </div>
+    </Dialog>
+  );
+}
+
+function StopDialog({ onClose, change, base }: { onClose: () => void; change: Change; base: string }) {
+  const qc = useQueryClient();
+  const [removeSpec, setRemoveSpec] = useState(false);
+  const stop = useMutation({
+    mutationFn: () => api.action(change.id, "cancel", { removeSpec }),
+    onSuccess: onClose,
+    onSettled: () => qc.invalidateQueries({ queryKey: ["change", change.id] }),
+  });
+  return (
+    <Dialog open onClose={onClose} title="Stop this change?">
+      <p className="text-sm text-ink-soft">The agents stop now. You can resume it later from where it was.</p>
+      <RemoveSpec change={change} base={base} checked={removeSpec} onChange={setRemoveSpec} />
+      {stop.error && <p role="alert" className="mt-3 text-sm text-fail">{stop.error.message}</p>}
+      <div className="mt-5 flex justify-end gap-2">
+        <Button variant="quiet" onClick={onClose}>Keep running</Button>
+        <Button variant="danger" onClick={() => stop.mutate()} disabled={stop.isPending}>Stop</Button>
+      </div>
+    </Dialog>
+  );
+}
+
+function Stat({ label, value, title }: { label: string; value: string; title?: string }) {
+  return (
+    <div title={title} className="flex items-baseline gap-1.5 whitespace-nowrap">
       <dt className="text-ink-faint">{label}</dt>
       <dd className="tabular-nums text-ink">{value}</dd>
     </div>
@@ -277,23 +363,27 @@ function ChangeLinks({ parent, followUps }: { parent: ChangeLink | null; followU
 /** The steps a rerun can start from: the ones the change runs, plus Explore for a type that offers it as an option. */
 function rerunPhases(change: Change): Phase[] {
   const phases = changePhases(change);
-  return CHANGE_TYPE_PRESETS[change.type].explore === "option" && !phases.includes("explore") ? ["explore", ...phases] : phases;
+  return CHANGE_TYPE_PRESETS[change.type].explore === "option" && change.depth === "full" && !phases.includes("explore") ? ["explore", ...phases] : phases;
 }
 
 function RetryDialog({ open, onClose, id, current, change }: { open: boolean; onClose: () => void; id: string; current: Phase; change: Change }) {
   const qc = useQueryClient();
   const [phase, setPhase] = useState<Phase>(current);
   const [instruction, setInstruction] = useState("");
+  const [asFull, setAsFull] = useState(false);
   useEffect(() => {
     setPhase(current);
     setInstruction("");
+    setAsFull(false);
   }, [current, open]);
+  // Only a whole new run can take the separate steps.
+  const canBeFull = change.depth === "quick" && phase === changePhases(change)[0];
   const resetsLock = PIPELINE.indexOf(phase) <= PIPELINE.indexOf("tests");
   return (
     <Dialog open={open} onClose={onClose} title="Rerun from a step">
       <Select value={phase} onChange={(e) => setPhase(e.target.value as Phase)}>
         {rerunPhases(change).map((p) => (
-          <option key={p} value={p}>{PHASE_LABEL[p]}</option>
+          <option key={p} value={p}>{phaseLabel(change, p)}</option>
         ))}
       </Select>
       <p className="mt-3 text-sm text-ink-soft">
@@ -301,6 +391,17 @@ function RetryDialog({ open, onClose, id, current, change }: { open: boolean; on
           ? "Later steps run again, and the acceptance tests are rewritten and locked again. Existing commits stay on the branch."
           : "Keeps the locked tests and continues the fix loop from this step."}
       </p>
+      {canBeFull && (
+        <label className="mt-3 flex cursor-pointer items-start gap-2 text-sm">
+          <input type="checkbox" className="mt-1 accent-draft" checked={asFull} onChange={(e) => setAsFull(e.target.checked)} />
+          <span>
+            <span className="block font-medium">Run as Full</span>
+            <span className="block text-xs text-ink-faint">
+              Proposal, specs, design and tasks as separate steps, with your usual effort settings. Starts from the documents already written.
+            </span>
+          </span>
+        </label>
+      )}
       <label className="mt-4 block">
         <span className="mb-1 block text-sm font-medium">What should change? <span className="font-normal text-ink-faint">(optional)</span></span>
         <Textarea
@@ -316,12 +417,12 @@ function RetryDialog({ open, onClose, id, current, change }: { open: boolean; on
         <Button
           variant="primary"
           onClick={async () => {
-            await api.retry(id, phase, instruction);
+            await api.retry(id, phase, instruction, canBeFull && asFull ? "full" : undefined);
             void qc.invalidateQueries({ queryKey: ["change", id] });
             onClose();
           }}
         >
-          Rerun from {PHASE_LABEL[phase]}
+          {canBeFull && asFull ? "Run as Full" : `Rerun from ${phaseLabel(change, phase)}`}
         </Button>
       </div>
     </Dialog>

@@ -3,23 +3,13 @@ import { rm } from "node:fs/promises";
 import { join } from "node:path";
 import { deliveryRefusal } from "@specloop/shared";
 import { PrError } from "./pr.js";
-import { git, gitRun } from "./shell.js";
+import { checkoutOf, git, gitRun } from "./shell.js";
 import type { Store } from "./store.js";
 import { leftovers, worktreeEdits } from "./worktree.js";
 
 const inFlight = new Set<string>();
 const gitTooOld = "git 2.38 or newer is needed (see Settings → This computer).";
 const errText = (e: unknown) => (e instanceof Error ? e.message : String(e)).trim();
-
-/** Worktree that has `branch` checked out, if any (the main checkout counts). */
-async function checkoutOf(repo: string, branch: string): Promise<string | null> {
-  const list = await git(repo, ["worktree", "list", "--porcelain"]);
-  for (const block of list.split("\n\n")) {
-    const path = block.match(/^worktree (.+)$/m)?.[1];
-    if (path && block.split("\n").includes(`branch refs/heads/${branch}`)) return path;
-  }
-  return null;
-}
 
 /**
  * Files the change adds that the checkout already has, untracked (not ignored): git refuses to merge over them

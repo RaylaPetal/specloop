@@ -1,5 +1,5 @@
 import { presetOf, TOOL_IDS, type AgentPhase, type ChangeType, type MachineCheck, type ToolId, type ToolStatus } from "@specloop/shared";
-import { existsSync, mkdirSync, readFileSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { delimiter, dirname, join } from "node:path";
 import { TOOLS_BIN, TOOLS_DIR } from "./paths.js";
@@ -224,8 +224,53 @@ export function installTool(id: ToolId): Promise<ToolStatus> {
   return job;
 }
 
+/** An MCP server a repository defines in its `.mcp.json`. */
+export type McpServer = { type?: "stdio"; command: string; args?: string[]; env?: Record<string, string> } | { type: "http" | "sse"; url: string; headers?: Record<string, string> };
+
+/** Expands `${VAR}` and `${VAR:-default}`, as Claude Code does in `.mcp.json`. A variable that isn't set stays as written. */
+export function expandVars(s: string, env: NodeJS.ProcessEnv, missing: Set<string>): string {
+  return s.replace(/\$\{([A-Za-z_][A-Za-z0-9_]*)(?::-([^}]*))?\}/g, (all, name: string, fallback?: string) => {
+    if (env[name] !== undefined && (env[name] !== "" || fallback === undefined)) return env[name]!;
+    if (fallback !== undefined) return fallback;
+    missing.add(name);
+    return all;
+  });
+}
+
+/** MCP servers from the worktree's `.mcp.json`. Problems are warnings, never a reason not to start the session. */
+export function repoMcpServers(cwd: string, env: NodeJS.ProcessEnv = process.env): { servers: Record<string, McpServer>; warnings: string[] } {
+  const file = join(cwd, ".mcp.json");
+  const servers: Record<string, McpServer> = {};
+  const warnings: string[] = [];
+  if (!existsSync(file)) return { servers, warnings };
+  let defs: unknown;
+  try {
+    defs = (JSON.parse(readFileSync(file, "utf8")) as { mcpServers?: unknown } | null)?.mcpServers ?? {};
+  } catch (e) {
+    return { servers, warnings: [`Couldn't read it, so its MCP servers are left out: ${(e as Error).message}`] };
+  }
+  const isObject = (v: unknown): v is Record<string, unknown> => !!v && typeof v === "object" && !Array.isArray(v);
+  if (!isObject(defs)) return { servers, warnings: ["`mcpServers` isn't an object, so its MCP servers are left out"] };
+  for (const [name, def] of Object.entries(defs)) {
+    const missing = new Set<string>();
+    const text = (v: unknown) => expandVars(String(v), env, missing);
+    const record = (v: unknown) => (isObject(v) ? Object.fromEntries(Object.entries(v).map(([k, x]) => [k, text(x)])) : undefined);
+    if (isObject(def) && typeof def.command === "string" && (def.type === undefined || def.type === "stdio"))
+      servers[name] = { type: "stdio", command: text(def.command), args: Array.isArray(def.args) ? def.args.map(text) : [], env: record(def.env) };
+    else if (isObject(def) && typeof def.url === "string" && (def.type === "http" || def.type === "sse"))
+      servers[name] = { type: def.type, url: text(def.url), headers: record(def.headers) };
+    else warnings.push(`The MCP server "${name}" is left out: it needs a command, or a url with type http or sse`);
+    if (missing.size) warnings.push(`The MCP server "${name}" uses variables that aren't set: ${[...missing].join(", ")}`);
+  }
+  return { servers, warnings };
+}
+
 export interface SessionTools {
-  /** stdio MCP servers for this session. */
+  /** MCP servers the repository defines, except those Specloop also wires in. */
+  repoServers: Record<string, McpServer>;
+  /** Problems found in the repository's `.mcp.json`. */
+  warnings: string[];
+  /** stdio MCP servers Specloop wires in for this session. */
   mcpServers: Record<string, { command: string; args: string[] }>;
   /** Route Bash through `rtk hook claude` (Claude only; Codex gets instructions instead). */
   rtk: boolean;
@@ -233,8 +278,11 @@ export interface SessionTools {
   instructions: string;
 }
 
-/** Phases that may need library docs; the others skip Context7 so its tool schemas aren't resent every turn. */
-export const DOCS_PHASES = new Set<string>(["design", "tests", "implement"]);
+/**
+ * Phases that may need library docs; the others skip Context7 so its tool schemas aren't resent every turn. The spec
+ * steps all have it: they continue one session, and a different tool list would throw away its cache.
+ */
+export const DOCS_PHASES = new Set<string>(["propose", "design", "tasks", "tests", "implement"]);
 
 /** Whether a step of this change type gets library docs: the docs phases, plus the ones its type adds. */
 export const wantsDocs = (type: ChangeType, phase: AgentPhase) => DOCS_PHASES.has(phase) || presetOf(type).docsPhases.includes(phase);
@@ -270,7 +318,10 @@ export async function sessionTools(cwd: string, phase?: string, docs?: boolean):
   if (installed.has("openspec")) {
     notes.push("- `openspec` CLI: specs live under `openspec/`. `openspec list --specs`, `openspec show <id> --type spec`, `openspec validate <change> --strict`.");
   }
+  const repo = repoMcpServers(cwd);
   return {
+    repoServers: Object.fromEntries(Object.entries(repo.servers).filter(([name]) => !(name in mcpServers))),
+    warnings: repo.warnings,
     mcpServers,
     rtk: installed.has("rtk"),
     instructions: notes.length ? `\n\n## Tools available in this session\n${notes.join("\n")}` : "",

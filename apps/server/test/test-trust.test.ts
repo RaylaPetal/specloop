@@ -90,7 +90,7 @@ describe("contracts", () => {
   });
 
   it("rejects an expectation other than new or keeps", () => {
-    const out = { testFiles: [], testCommand: "x", junitPath: "", coverage: [], fileCommand: "", decisions: [], tests: [{ ...label("a"), expectation: "maybe" }] };
+    const out = { testFiles: [], testCommand: "x", junitPath: "", handoff: "", fileCommand: "", decisions: [], tests: [{ ...label("a"), expectation: "maybe" }] };
     expect(() => TestsOutput.parse(out)).toThrow();
     expect(TestsOutput.parse({ ...out, tests: [label("a")] }).tests).toHaveLength(1);
   });

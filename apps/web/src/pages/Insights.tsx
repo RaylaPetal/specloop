@@ -5,7 +5,7 @@ import { CHANGE_TYPE_PRESETS, CHANGE_TYPES, INSIGHT_PERIODS, PHASE_LABEL, type C
 import { api } from "../api";
 import { BarChart, HBarChart, RangeChart } from "../components/charts";
 import { AGENT_LABEL } from "../components/status";
-import { cn, duration, Empty, money, Select, tokens } from "../components/ui";
+import { cn, duration, Empty, money, Select, tokens, tokenText } from "../components/ui";
 
 /** The page's filters, kept in the URL; a missing or invalid value means its default. */
 export interface InsightsSearch {
@@ -71,7 +71,7 @@ function Totals({ d }: { d: InsightsData }) {
         <Tile label="Finished" value={t.finished} />
         <Tile label="Shipped" value={t.shipped} />
         <Tile label="Cancelled" value={t.cancelled} />
-        <Tile label="Spend" value={money(t.costUsd)} note={`${tokens(t.tokensIn)} in · ${tokens(t.tokensOut)} out`} />
+        <Tile label="Spend" value={money(t.costUsd)} note={tokenText(t)} />
         <Tile label="Median cost" value={t.medianCostUsd === null ? "—" : money(t.medianCostUsd)} note="per finished change" />
         <Tile label="Median time" value={wait(t.medianDurationMs)} note="created to finished" />
       </div>

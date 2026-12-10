@@ -1,21 +1,28 @@
 import PQueue from "p-queue";
 import { createHash } from "node:crypto";
 import { existsSync } from "node:fs";
-import { cp, mkdir, readFile, rm, writeFile } from "node:fs/promises";
+import { cp, mkdir, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import {
   AGENT_KINDS,
   changePhases,
   deliveryRefusal,
   effectiveExpectation,
+  depthFor,
   exploreFor,
   GATES,
+  HANDOFF_MAX,
+  isPlanning,
+  roleOf,
+  stopsAtProposal,
   nextPhase,
+  parseTasks,
+  phaseLabel,
+  quickPipeline,
   PIPELINE,
   presetOf,
   disputeKey,
   gateOf,
-  PHASE_LABEL,
   type AgentConfig,
   type CheckpointKind,
   sendable,
@@ -23,8 +30,10 @@ import {
   type AgentPhase,
   type Change,
   type ChangeType,
+  type Depth,
   type Phase,
   type PhaseOutput,
+  type SpecTask,
   type Project,
   type LastStep,
   type GateResult,
@@ -33,6 +42,8 @@ import {
   type TestLabel,
 } from "@specloop/shared";
 import { adapters, AgentError, tail } from "./agents/index.js";
+import { addUsage, NO_USAGE, type Usage } from "./agents/types.js";
+import { changeDocs, changeDocsBlock, diffBlock } from "./context.js";
 import { isInside, removeDir, toPosix } from "./fsutil.js";
 import { emptyState, type EngineState } from "./db.js";
 import { failureSignature, readReports } from "./junit.js";
@@ -45,6 +56,7 @@ import {
   archivedName,
   artifactInstructions,
   changeDocsDir,
+  changesIgnored,
   ensureChange,
   ensureOpenSpec,
   isOpenSpecRepo,
@@ -58,12 +70,14 @@ import {
 } from "./openspec.js";
 import { SETUP_BRANCH } from "./setup.js";
 import { behindBase } from "./sync.js";
+import { branchBusy, folderTree, publishFolder } from "./publish.js";
 import { leftovers, worktreeEdits } from "./worktree.js";
 import { relatedCapabilities } from "./specs.js";
 import { readLimits } from "./limits.js";
-import { buildPrompt, changeDir, reviewFeedback, SYSTEM_PROMPT, type ParentContext } from "./prompts.js";
+import { profileFor } from "./profiles.js";
+import { buildPrompt, changeDir, reviewFeedback, systemPromptFor, type ParentContext } from "./prompts.js";
 import { outputJsonSchema, parseOutput } from "./schema.js";
-import { COMMIT_ID, exec, git, gitRun, sh, TEST_TIMEOUT_MS } from "./shell.js";
+import { checkoutOf, COMMIT_ID, exec, git, gitRun, sh, TEST_TIMEOUT_MS } from "./shell.js";
 import { toolStatus, wantsDocs } from "./tools.js";
 import type { Store } from "./store.js";
 
@@ -184,15 +198,44 @@ export class Engine {
     }
   }
 
-  cancel(id: string) {
+  /** Stops the change for good. `removeSpec` also takes its published documents off the base branch. */
+  async cancel(id: string, removeSpec = false) {
     const a = this.active.get(id);
+    if (removeSpec) {
+      await this.refuseIfBusy(id);
+      this.store.updateState(id, { removeSpec: true });
+    }
     if (a) {
       a.reason = "cancel";
       a.abort.abort();
     } else {
       this.store.closeCheckpoint(id, "cancelled");
       this.store.updateChange(id, { status: "cancelled" });
+      if (removeSpec) await this.removeSpec(id);
     }
+  }
+
+  /** Waits for a stopped change's run to wind down, up to `ms`. */
+  async settled(id: string, ms = 10_000) {
+    const until = Date.now() + ms;
+    while (this.active.has(id) && Date.now() < until) await new Promise((r) => setTimeout(r, 50));
+  }
+
+  async refuseIfBusy(id: string) {
+    const { change, project } = this.ctx(id);
+    if (change.specsOnBase && (await branchBusy(project.repoPath, project.baseBranch)))
+      throw new Error(`${project.baseBranch} is in the middle of a merge or rebase. Finish it first, or keep the spec.`);
+  }
+
+  /** Takes the change's published documents off the base branch, with a commit that deletes only their folder. */
+  async removeSpec(id: string) {
+    const { change, project } = this.ctx(id);
+    this.store.updateState(id, { removeSpec: false });
+    if (!change.specsOnBase) return;
+    const r = await publishFolder({ repo: project.repoPath, branch: project.baseBranch, from: null, folder: changeDir(change), message: `specloop(${change.slug}): remove the spec` });
+    if (r.skipped === "busy") throw new Error(`${project.baseBranch} is in the middle of a merge or rebase, so the spec is still there.`);
+    this.store.updateState(id, { specTree: "", specPending: "" });
+    if (r.commit) this.log(id, "status", `Removed the spec from ${project.baseBranch}`, `${changeDir(change)}${r.kept.length ? `\nKept, with your own edits:\n${r.kept.join("\n")}` : ""}`);
   }
 
   resume(id: string) {
@@ -213,8 +256,10 @@ export class Engine {
     if (gate === "sync") return this.continueSync(id);
     if (gate === "exploration") this.store.updateState(id, { exploreNotes: notes.trim() });
     else if (gate === "proposal") {
-      this.store.updateState(id, { proposalApproved: true });
-      this.log(id, "status", "Proposal accepted");
+      // Quick stops here for the whole spec, so accepting it approves the tasks too.
+      const quick = change.depth === "quick";
+      this.store.updateState(id, { proposalApproved: true, ...(quick ? { tasksApproved: true } : {}) });
+      this.log(id, "status", quick ? "Spec accepted" : "Proposal accepted");
     } else this.store.updateState(id, { tasksApproved: true });
     this.store.closeCheckpoint(id, "approved");
     this.resume(id);
@@ -229,7 +274,8 @@ export class Engine {
     if (change.type !== "spike") throw new Error("Only a spike can be continued as a feature");
     if (this.active.has(id) || change.status !== "done") throw new Error("Continue a spike once its exploration is done");
     this.store.updateState(id, { exploreNotes: notes.trim() });
-    this.store.updateChange(id, { type: "feature", explore: true, phase: "propose" });
+    // From now on its documents are a plan to build: they go to the base branch like any other change's.
+    this.store.updateChange(id, { type: "feature", explore: true, phase: "propose", specsOnBase: this.ctx(id).project.specsOnBase });
     this.log(id, "status", "Continued as a feature", notes.trim());
     this.resume(id);
   }
@@ -273,25 +319,37 @@ export class Engine {
     const dir = join(change.worktreePath, changeDir(change));
     const path = resolve(dir, file);
     if (!file.endsWith(".md") || !isInside(dir, path) || !existsSync(path)) throw new Error(`Not a document of this change: ${file}`);
+    // First bring in what the base branch has, so that saving one document doesn't undo an edit of another there.
+    await this.adoptEdits(id);
     await writeFile(path, content.endsWith("\n") ? content : content + "\n");
     if (!(await git(change.worktreePath, ["status", "--porcelain", "--", path]))) return;
-    await this.commit(id, `specloop(${change.slug}): ${file} edited by the maintainer`);
+    await this.commitSpec(id, `specloop(${change.slug}): ${file} edited by the maintainer`);
     await this.syncSpecs(id);
     this.log(id, "file", `You edited ${file}`);
   }
 
-  /** Sends the proposal back to its agent with the maintainer's feedback. */
+  /** Sends the proposal (Quick: the whole spec) back to its agent with the maintainer's feedback. */
   requestProposalChanges(id: string, feedback: string) {
-    this.store.updateState(id, { feedback: feedback.trim(), proposalApproved: false });
+    const quick = this.ctx(id).change.depth === "quick";
+    this.store.updateState(id, { feedback: feedback.trim(), feedbackFrom: "maintainer", proposalApproved: false, ...(quick ? { tasksApproved: false } : {}) });
     this.store.updateChange(id, { phase: "propose" });
-    this.log(id, "status", "Changes requested on the proposal", feedback.trim());
+    this.log(id, "status", `Changes requested on the ${quick ? "spec" : "proposal"}`, feedback.trim());
     this.store.closeCheckpoint(id, "changes_requested");
     this.resume(id);
   }
 
-  /** Restart from a given phase. Restarting at or before `tests` drops the test lock. */
-  retryFrom(id: string, phase: Phase, instruction = "") {
+  /**
+   * Restart from a given phase. Restarting at or before `tests` drops the test lock. `asFull` turns a Quick change
+   * into a Full one, with the settings it would have had; its documents stay as the starting point.
+   */
+  retryFrom(id: string, phase: Phase, instruction = "", asFull = false) {
     const idx = PIPELINE.indexOf(phase);
+    if (asFull) {
+      const { change, state } = this.ctx(id);
+      this.store.updateChange(id, { depth: "full", pipeline: state.fullPipeline ?? change.pipeline });
+      this.store.updateState(id, { fullPipeline: null });
+      this.log(id, "status", "Running as Full", "Proposal, Specs & design and Tasks run as separate steps, starting from the documents already written.");
+    }
     if (idx <= PIPELINE.indexOf("tests")) {
       const row = this.store.getChangeRow(id)!;
       this.store.updateState(id, {
@@ -302,6 +360,15 @@ export class Engine {
         costCapBase: row.state.costCapBase,
         // The branch isn't reset, so a new baseline would see the change's own code.
         gateBaseline: row.state.gateBaseline,
+        fullPipeline: row.state.fullPipeline,
+        specTree: row.state.specTree,
+        specPending: row.state.specPending,
+        onParent: row.state.onParent,
+        startedOutside: row.state.startedOutside,
+        session: row.state.session,
+        sessionKey: row.state.sessionKey,
+        // Notes of the steps that run again are dropped.
+        handoff: Object.fromEntries(Object.entries(row.state.handoff).filter(([p]) => PIPELINE.indexOf(p as Phase) < idx)),
       });
       this.store.updateChange(id, { phase, iteration: 0, lockCommit: "", ...(phase === "explore" ? { explore: true } : {}) });
     } else {
@@ -309,7 +376,7 @@ export class Engine {
       this.store.updateChange(id, { phase });
     }
     this.store.updateState(id, { instruction: instruction.trim() });
-    if (instruction.trim()) this.log(id, "status", `Rerun from ${PHASE_LABEL[phase]} with your instruction`, instruction.trim());
+    if (instruction.trim()) this.log(id, "status", `Rerun from ${phaseLabel(this.ctx(id).change, phase)} with your instruction`, instruction.trim());
     this.store.closeCheckpoint(id, "rerun");
     this.resume(id);
   }
@@ -317,14 +384,20 @@ export class Engine {
   // ------------------------------------------------------------------
 
   private log(changeId: string, kind: Parameters<Store["addEvent"]>[2], title: string, body = "", runId: string | null = null) {
-    this.store.addEvent(changeId, runId, kind, title, body);
+    const event = this.store.addEvent(changeId, runId, kind, title, body);
     if (kind === "tool" || kind === "command" || kind === "file") {
       const detail = kind === "command" ? "" : body.split("\n")[0].trim();
-      this.steps.set(changeId, { kind, title: `${title}${detail ? ` ${detail}` : ""}`.slice(0, 200), at: Date.now() });
+      this.setStep(changeId, { kind, title: `${title}${detail ? ` ${detail}` : ""}`.slice(0, 200), at: Date.now(), eventId: event.id });
     }
   }
 
-  /** What the change's agent did last (a tool call, command or file edit), kept in memory for the board. */
+  private setStep(changeId: string, step: LastStep | null) {
+    if (step) this.steps.set(changeId, step);
+    else this.steps.delete(changeId);
+    this.store.bus.emit("message", { type: "step", changeId, step });
+  }
+
+  /** What the change's agent is doing or did last (a tool call, command or file edit), kept in memory. */
   lastStep(changeId: string): LastStep | null {
     return this.steps.get(changeId) ?? null;
   }
@@ -342,6 +415,7 @@ export class Engine {
       this.store.updateChange(id, { status: "running", error: "" });
       await this.ensureWorktree(id);
       await this.prepareWorktree(id);
+      if (this.ctx(id).state.takeover) await this.pickStart(id);
       await this.loop(id, abort.signal, slot);
     } catch (err) {
       // The final status is applied after the specs are mirrored (below), so whoever sees the change stop
@@ -376,6 +450,9 @@ export class Engine {
       await this.syncSpecs(id);
       finish?.();
       this.active.delete(id);
+      this.setStep(id, null);
+      if (this.store.getChangeRow(id)?.state.removeSpec)
+        await this.removeSpec(id).catch((e: Error) => this.log(id, "warning", "Couldn't remove the spec from the base branch", e.message));
     }
   }
 
@@ -413,6 +490,31 @@ export class Engine {
 
     const r = await this.removeWorktree(id);
     this.store.updateChange(id, { shipNote: r.kept.length ? `Kept the worktree: it has uncommitted edits.\n${r.kept.join("\n")}` : "" });
+    await this.tidyBase(id);
+  }
+
+  /**
+   * After shipping: when the base branch has the change's archived documents and still its active folder, removes the
+   * folder. A squash merge does that: the commit that added the folder isn't an ancestor of the squashed one, so the
+   * merge keeps both copies. The watcher calls it again, since a merged pull request only reaches the local base
+   * branch when the maintainer pulls.
+   */
+  async tidyBase(id: string) {
+    const { change, project, state } = this.ctx(id);
+    if (!change.specsOnBase || !change.shippedAt || state.baseTidied || !existsSync(project.repoPath)) return;
+    try {
+      const listed = (await git(project.repoPath, ["ls-tree", "-d", "--name-only", project.baseBranch, "--", "openspec/changes/archive/"])).split("\n");
+      const archived = (d: string) => (change.specArchive ? d === change.specArchive : archiveOf(d, change.slug));
+      if (!listed.some((d) => archived(d.split("/").pop()!))) return;
+      if (await folderTree(project.repoPath, project.baseBranch, changeDir(change))) {
+        const r = await publishFolder({ repo: project.repoPath, branch: project.baseBranch, from: null, folder: changeDir(change), message: `specloop(${change.slug}): remove the shipped change's open spec` });
+        if (r.skipped === "busy") return;
+        this.log(id, "status", `Removed the open spec from ${project.baseBranch}`, `Its archived copy is already there.${r.kept.length ? `\nKept, with your own edits:\n${r.kept.join("\n")}` : ""}`);
+      }
+      this.store.updateState(id, { baseTidied: true });
+    } catch (e) {
+      this.log(id, "warning", `Couldn't tidy the change's spec on ${project.baseBranch}`, e instanceof Error ? e.message : String(e));
+    }
   }
 
   /**
@@ -611,12 +713,14 @@ export class Engine {
       : parent.specsLocal
         ? `\`${join(project.repoPath, changeDir(parent))}/\` in the maintainer's checkout (read it there)`
         : `\`${changeDir(parent)}/\` on branch \`${parent.branch}\``;
+    // A follow-up still being planned has no base commit, but already sits on its parent's code.
+    const from = change.baseCommit || (this.ctx(change.id).state.onParent ? parent.baseCommit : "");
     return {
       title: parent.title,
       summary: this.store.lastSummary(parent.id),
       files,
       docs,
-      onParentBranch: parent.delivery !== "shipped" && !!change.baseCommit && !!parent.branch && (await git(project.repoPath, ["merge-base", "--is-ancestor", change.baseCommit, parent.branch]).then(() => true, () => false)),
+      onParentBranch: parent.delivery !== "shipped" && !!parent.branch && !!from && (await git(project.repoPath, ["merge-base", "--is-ancestor", from, parent.branch]).then(() => true, () => false)),
     };
   }
 
@@ -637,21 +741,203 @@ export class Engine {
     await mkdir(WORKTREES_DIR, { recursive: true });
     const path = join(WORKTREES_DIR, change.id);
     const branch = branchOf(change);
+    const planning = isPlanning(change) && (await this.canPlanOnBase(id));
     // A follow-up of an unshipped change builds on that change's branch; otherwise on the base branch.
     const parent = change.parentId ? this.store.getChange(change.parentId) : null;
     const fromParent = !!parent?.branch && parent.delivery !== "shipped" && (await git(project.repoPath, ["rev-parse", "--verify", "--quiet", `refs/heads/${parent.branch}`]).then(() => true, () => false));
     const from = fromParent ? parent!.branch : project.baseBranch;
     const base = await git(project.repoPath, ["rev-parse", from]);
-    const branchExists = await git(project.repoPath, ["rev-parse", "--verify", "--quiet", `refs/heads/${branch}`]).then(() => true, () => false);
+    const branchExists = !planning && await git(project.repoPath, ["rev-parse", "--verify", "--quiet", `refs/heads/${branch}`]).then(() => true, () => false);
     await git(project.repoPath, ["worktree", "prune"]);
     if (existsSync(path)) {
       const left = await removeDir(path);
       if (left) throw new Halt("needs_attention", `The old worktree folder is in use and can't be replaced: ${left}`);
       await git(project.repoPath, ["worktree", "prune"]);
     }
+    if (planning) {
+      await git(project.repoPath, ["worktree", "add", "--detach", path, base]);
+      this.store.updateState(id, { onParent: fromParent });
+      // The parent's branch doesn't have the documents already written for this change.
+      if (fromParent && (await folderTree(project.repoPath, project.baseBranch, changeDir(change)))) {
+        await git(path, ["restore", `--source=${project.baseBranch}`, "--staged", "--worktree", "--", changeDir(change)]);
+        await git(path, [...COMMIT_ID, "commit", "--no-verify", "-q", "-m", `specloop(${change.slug}): spec`]);
+      }
+      this.store.updateChange(id, { worktreePath: path });
+      this.log(id, "status", "Worktree ready", `${path}\nThe spec is written on ${project.baseBranch}; the change gets its own branch when the acceptance tests start.${fromParent ? `\nIt starts from ${from}, the change it follows up on.` : ""}`);
+      return;
+    }
     await git(project.repoPath, branchExists ? ["worktree", "add", path, branch] : ["worktree", "add", "-b", branch, path, base]);
     this.store.updateChange(id, { worktreePath: path, branch, baseCommit: change.baseCommit || base });
     this.log(id, "status", "Worktree ready", `${path}\nbranch ${branch} from ${from} @ ${base.slice(0, 8)}${fromParent ? ` (the change it follows up on; delivering this one delivers that one too)` : ""}`);
+  }
+
+  /** Whether the change's documents can go to the base branch; when they can't, they stay on its branch. Says why. */
+  private async canPlanOnBase(id: string): Promise<boolean> {
+    const { change, project } = this.ctx(id);
+    const no = (why = "") => {
+      this.store.updateChange(id, { specsOnBase: false });
+      if (why) this.log(id, "status", "This change's spec stays on its own branch", why);
+      return false;
+    };
+    // Ignored specs are already kept in the checkout, outside git.
+    if (!presetOf(change.type).delivers || (await changesIgnored(project.repoPath))) return no();
+    if ((await gitRun(project.repoPath, ["cat-file", "-e", `${project.baseBranch}:openspec/config.yaml`])).code !== 0)
+      return no(`${project.baseBranch} has no OpenSpec configuration yet. Merge the project setup, and the specs of later changes go to ${project.baseBranch}.`);
+    return true;
+  }
+
+  /**
+   * Commits what a spec step wrote. On the base branch when the change is planned there (and on its own branch too once
+   * it has one, so both hold the same files); otherwise on its branch.
+   */
+  private async commitSpec(id: string, message: string) {
+    const { change, state } = this.ctx(id);
+    if (!change.specsOnBase) return void (await this.commit(id, message));
+    if (change.branch || state.onParent) await this.commit(id, message);
+    await this.publishSpec(id, message);
+    if (isPlanning(this.ctx(id).change) && !state.onParent) await this.moveToBase(id);
+  }
+
+  /** Publishes the worktree's documents to the base branch. A busy base branch leaves them for the next step. */
+  private async publishSpec(id: string, message: string) {
+    const { change, project, state } = this.ctx(id);
+    const folder = changeDir(change);
+    const from = join(change.worktreePath, folder);
+    if (!existsSync(from)) return;
+    const before = await folderTree(project.repoPath, project.baseBranch, folder);
+    if (state.specTree && before && before !== state.specTree)
+      this.log(id, "warning", `The spec was also committed to ${project.baseBranch} while the step ran`, `The step's version replaces it. Yours is in the history: git log ${project.baseBranch} -- ${folder}`);
+    const r = await publishFolder({ repo: project.repoPath, branch: project.baseBranch, from, folder, message });
+    if (r.skipped === "busy") {
+      if (!state.specPending)
+        this.log(id, "warning", `${project.baseBranch} is busy: the spec will be published later`, `Its checkout is in the middle of a merge, rebase, cherry-pick or revert. Nothing was committed to ${project.baseBranch}; the next step tries again.`);
+      this.store.updateState(id, { specPending: message });
+      return;
+    }
+    this.store.updateState(id, { specPending: "", specTree: await folderTree(project.repoPath, project.baseBranch, folder) });
+    if (r.commit) this.log(id, "status", `Committed the spec to ${project.baseBranch}`, `${folder} @ ${r.commit.slice(0, 8)}. Not pushed.`);
+    if (r.kept.length)
+      this.log(id, "warning", "You edited the spec while the step ran", `Your versions are still in your checkout, uncommitted:\n${r.kept.join("\n")}\nThe next step commits and uses them.`);
+  }
+
+  /** Moves a planning worktree to the base branch's latest commit, with the documents as they are there. */
+  private async moveToBase(id: string) {
+    const { change, project, state } = this.ctx(id);
+    if (state.specPending) return;
+    const cwd = change.worktreePath;
+    const folder = changeDir(change);
+    const to = await git(project.repoPath, ["rev-parse", project.baseBranch]);
+    const move = () => git(cwd, ["checkout", "-q", "--detach", to]);
+    // Staged first: git then sees the same files on both sides instead of untracked ones in the way.
+    if (existsSync(join(cwd, folder))) await git(cwd, ["add", "--", folder]);
+    await move().catch(async () => {
+      // Half-written documents of a step that didn't finish: the base branch has the version to go on from.
+      if (await folderTree(project.repoPath, to, folder)) await git(cwd, ["restore", `--source=${to}`, "--staged", "--worktree", "--", folder]);
+      await move().catch((e: Error) => this.log(id, "warning", `The worktree couldn't move to the latest ${project.baseBranch}`, `The change goes on from the commit it has.\n${e.message}`));
+    });
+  }
+
+  /**
+   * Before a spec step: publishes documents that were waiting, commits the maintainer's uncommitted edits of them in
+   * the base checkout, and brings what the base branch has into the worktree.
+   */
+  private async adoptEdits(id: string) {
+    const { change, project } = this.ctx(id);
+    if (!change.specsOnBase) return;
+    const repo = project.repoPath;
+    const base = project.baseBranch;
+    const folder = changeDir(change);
+    const pending = this.ctx(id).state.specPending;
+    if (pending) await this.publishSpec(id, pending);
+    let { state } = this.ctx(id);
+    if (state.specPending) return;
+    const checkout = await checkoutOf(repo, base);
+    if (state.specTree && checkout && existsSync(join(checkout, folder)) && (await git(checkout, ["status", "--porcelain", "--", folder]))) {
+      const r = await publishFolder({ repo, branch: base, from: join(checkout, folder), folder, message: `specloop(${change.slug}): spec edited by the maintainer` });
+      if (r.skipped === "busy") this.log(id, "warning", "Your edits of the spec aren't used yet", `${base} is in the middle of a merge or rebase.`);
+    }
+    const tree = await folderTree(repo, base, folder);
+    // Deleted or reverted on the base branch: the change still needs its documents.
+    if (!tree && state.specTree) return this.publishSpec(id, `specloop(${change.slug}): restore the spec`);
+    const edited = !!state.specTree && tree !== state.specTree;
+    if (edited) {
+      this.store.updateState(id, { specTree: tree });
+      this.log(id, "status", "Using your edits of the spec", `From ${folder} on ${base}.`);
+    }
+    state = this.ctx(id).state;
+    if (isPlanning(change) && !state.onParent) return this.moveToBase(id);
+    if (!edited) return;
+    await git(change.worktreePath, ["restore", `--source=${base}`, "--staged", "--worktree", "--", folder]);
+    await this.commit(id, `specloop(${change.slug}): spec edited by the maintainer`);
+  }
+
+  /**
+   * The implementation starts: gives a change planned on the base branch its own branch, from the commit that has its
+   * documents. Once it has one, a spec that was rewritten since is merged in from the base branch, so that both sides
+   * have the same history of it and a later merge doesn't conflict there. Returns true when the change was updated.
+   */
+  private async startBranch(id: string): Promise<boolean> {
+    await this.adoptEdits(id);
+    const { change, project, state } = this.ctx(id);
+    if (!change.specsOnBase) return false;
+    const cwd = change.worktreePath;
+    const base = project.baseBranch;
+    if (change.branch) {
+      if (!Number(await git(cwd, ["rev-list", "--count", `HEAD..${base}`, "--", changeDir(change)]))) return false;
+      if ((await gitRun(cwd, ["merge-tree", "--write-tree", "--no-messages", "HEAD", base])).code !== 0) return false;
+      if (await git(cwd, ["status", "--porcelain", "--untracked-files=no"])) await this.commit(id, `specloop(${change.slug}): before merging ${base}`);
+      const baseHead = await git(cwd, ["rev-parse", base]);
+      await git(cwd, [...COMMIT_ID, "merge", "--no-verify", "--no-edit", "-q", "-m", `specloop(${change.slug}): merge ${base} with the new spec`, baseHead]);
+      this.store.updateState(id, { syncBase: baseHead });
+      this.log(id, "status", `Merged ${base} into the branch`, "It has the spec written in this rerun.");
+      return true;
+    }
+    const branch = branchOf(change);
+    const parent = change.parentId ? this.store.getChange(change.parentId) : null;
+    const start = state.onParent && parent?.branch ? await git(cwd, ["merge-base", "HEAD", parent.branch]) : await git(cwd, ["rev-parse", "HEAD"]);
+    await git(cwd, ["switch", "-q", "-c", branch]);
+    this.store.updateChange(id, { branch, baseCommit: start });
+    // Documents the busy base branch couldn't take yet start on the branch.
+    if (state.specPending && !state.onParent) await this.commit(id, state.specPending);
+    this.log(id, "status", "Branch created", `${branch} from ${state.onParent && parent ? parent.branch : base} @ ${start.slice(0, 8)}`);
+    return true;
+  }
+
+  /**
+   * A change taken over from the repository: starts at the first step whose documents are missing. A complete spec that
+   * passes validation goes straight to the acceptance tests; one that doesn't goes back to the spec agent.
+   */
+  private async pickStart(id: string) {
+    const { change } = this.ctx(id);
+    const dir = join(change.worktreePath, changeDir(change));
+    const docs = await changeDocs(dir);
+    const has = (p: string) => docs.some((f) => f.startsWith(p));
+    const quick = change.depth === "quick";
+    const specs = presetOf(change.type).deltaSpecs === "none" || has("specs/");
+    const complete = has("proposal.md") && specs && has("tasks.md");
+    const state: Partial<EngineState> = { takeover: false };
+    let phase: Phase = "propose";
+    if (complete) {
+      const v = await validateChange(change.worktreePath, change.slug);
+      // Taking over a complete spec is approving it.
+      if (v.valid) Object.assign(state, { proposalApproved: true, tasksApproved: true });
+      else {
+        Object.assign(state, {
+          proposalApproved: !quick,
+          feedbackFrom: "validation",
+          feedback: `\`openspec validate ${change.slug} --strict\` failed. Fix every issue in the change's artifacts (proposal, specs, design, tasks) and change nothing else:\n${v.issues.map((i) => `- ${i}`).join("\n")}`,
+        });
+        this.log(id, "warning", "The spec doesn't pass OpenSpec's validation", v.issues.join("\n"));
+      }
+      phase = v.valid ? "tests" : quick ? "propose" : "tasks";
+    } else if (!quick && has("proposal.md")) {
+      phase = has("specs/") ? "tasks" : nextPhase(change, "propose")!;
+      if (has("specs/")) state.proposalApproved = true;
+    }
+    if (has("tasks.md") && parseTasks(await readFile(join(dir, "tasks.md"), "utf8")).some((t) => t.done)) state.startedOutside = true;
+    this.store.updateState(id, state);
+    this.store.updateChange(id, { phase });
+    this.log(id, "status", `Taken over from the repository: starting at ${phaseLabel(change, phase)}`, docs.join("\n"));
   }
 
   /**
@@ -709,6 +995,7 @@ export class Engine {
       this.log(id, "status", "Reverted the OpenSpec archive commit for the rerun");
     }
     const local = await specsIgnored(project.repoPath);
+    if (change.specsOnBase && change.branch && !state.specTree) await this.canPlanOnBase(id);
     if (local !== change.specsLocal) this.store.updateChange(id, { specsLocal: local });
     if (local) {
       // openspec/ is git-ignored, so the worktree has no specs: work from the maintainer's own.
@@ -737,10 +1024,15 @@ export class Engine {
     // A verify-only pass (after a sync) keeps the archived spec as it is; recreating the change folder would leave a
     // stray, uncommitted openspec/changes/<slug>/ behind.
     if (!state.verifyOnly) {
+      if (state.seedFrom) {
+        // Taken over, with documents the base branch doesn't have.
+        if (existsSync(state.seedFrom)) await cp(state.seedFrom, join(cwd, changeDir(change)), { recursive: true, force: true });
+        this.store.updateState(id, { seedFrom: "" });
+      }
       await ensureChange(cwd, change.slug);
       // Refactors and upgrades write no delta specs: OpenSpec must know, or strict validation fails. A spike never
       // validates, so it isn't marked.
-      if (presetOf(change.type).deltaSpecs === "none" && changePhases(change).includes("tasks")) await setSkipSpecs(cwd, change.slug, true);
+      if (presetOf(change.type).deltaSpecs === "none" && changePhases(change).includes("tests")) await setSkipSpecs(cwd, change.slug, true);
     }
     const pipeline = change.pipeline;
     const realAgents = [...Object.values(pipeline.phases), pipeline.loop.escalation].some((c) => c && c.agent !== "fake");
@@ -764,13 +1056,19 @@ export class Engine {
         throw new Halt("needs_attention", `Spent $${change.costUsd.toFixed(2)}, past the $${cap.toFixed(2)} cost cap. Resume to allow another $${cap.toFixed(2)}.`);
 
       // The proposal checkpoint stands before whichever step the type runs after the proposal.
-      if (change.phase === nextPhase(change, "propose") && pipeline.loop.proposalGate && !state.proposalApproved)
-        throw new Halt("awaiting_approval", "Proposal ready: accept it, edit it, or ask for changes", "proposal");
+      if (change.phase === nextPhase(change, "propose") && stopsAtProposal(change) && !state.proposalApproved) throw proposalReady(change);
+
+      const at = PIPELINE.indexOf(change.phase);
+      if (at >= PIPELINE.indexOf("tests") && !(change.phase === "tests" && pipeline.loop.approvalGate && !state.tasksApproved)) {
+        // At the acceptance tests the plan is final: the change gets its branch, or the branch gets the new plan.
+        if ((change.phase === "tests" || isPlanning(change)) && (await this.startBranch(id))) continue;
+        if (state.specPending && !change.specArchive) await this.publishSpec(id, state.specPending);
+      } else if (at < PIPELINE.indexOf("tests")) await this.adoptEdits(id);
 
       switch (change.phase) {
         case "explore": {
           await this.agentPhase(id, "explore", pipeline.phases.explore, signal);
-          await this.commit(id, `specloop(${change.slug}): explore`);
+          await this.commitSpec(id, `specloop(${change.slug}): explore`);
           const next = nextPhase(change, "explore");
           // A spike ends here: the exploration is what it delivers (nothing to archive, no branch to ship).
           if (!next) throw new Halt("done", "Spike finished: the exploration is ready. Read it, then continue it as a feature if it's worth building");
@@ -780,25 +1078,28 @@ export class Engine {
 
         case "propose": {
           const revision = !!state.feedback;
+          const quick = change.depth === "quick";
           await this.agentPhase(id, "propose", pipeline.phases.propose, signal);
           this.store.updateState(id, { feedback: "" });
-          await this.commit(id, `specloop(${change.slug}): ${revision ? "revise proposal" : "propose"}`);
+          // A Quick change's whole spec is written now.
+          if (quick) await this.validateSpec(id, "propose", signal);
+          const what = quick ? "spec" : "proposal";
+          await this.commitSpec(id, `specloop(${change.slug}): ${revision ? `revise ${what}` : quick ? "spec" : "propose"}`);
           this.store.updateChange(id, { phase: nextPhase(change, "propose")! });
-          if (pipeline.loop.proposalGate && !state.proposalApproved)
-            throw new Halt("awaiting_approval", "Proposal ready: accept it, edit it, or ask for changes", "proposal");
+          if (stopsAtProposal(change) && !state.proposalApproved) throw proposalReady(change);
           break;
         }
 
         case "design":
           await this.agentPhase(id, "design", pipeline.phases.design, signal);
-          await this.commit(id, `specloop(${change.slug}): design`);
+          await this.commitSpec(id, `specloop(${change.slug}): design`);
           this.store.updateChange(id, { phase: nextPhase(change, "design")! });
           break;
 
         case "tasks": {
           await this.agentPhase(id, "tasks", pipeline.phases.tasks, signal);
-          await this.validateSpec(id, signal);
-          await this.commit(id, `specloop(${change.slug}): tasks`);
+          await this.validateSpec(id, "tasks", signal);
+          await this.commitSpec(id, `specloop(${change.slug}): tasks`);
           this.store.updateChange(id, { phase: nextPhase(change, "tasks")! });
           if (pipeline.loop.approvalGate && !state.tasksApproved)
             throw new Halt("awaiting_approval", "Spec ready: waiting for approval before tests and implementation", "tasks");
@@ -810,7 +1111,7 @@ export class Engine {
             throw new Halt("awaiting_approval", "Spec ready: waiting for approval before tests and implementation", "tasks");
           await this.noteGenerated(id, () => this.takeGateBaseline(id, signal));
           // After "Rerun from", the feature code from earlier rounds is still on the branch: new tests would pass.
-          const implemented = this.store.listRuns(id).some((r) => r.phase === "implement" && r.status === "succeeded");
+          const implemented = state.startedOutside || this.store.listRuns(id).some((r) => r.phase === "implement" && r.status === "succeeded");
           let out: PhaseOutput<"tests">;
           let testCommand: string;
           let testFiles: string[];
@@ -824,7 +1125,7 @@ export class Engine {
             labels = out.tests.map((l) => ({ ...l, file: rel(l.file) }));
             testFiles = [...new Set([...out.testFiles.map(rel), ...labels.map((l) => l.file)])];
             if (implemented) {
-              this.log(id, "warning", "Red-before-green check skipped", "This change's branch already holds an implementation from an earlier run, so new tests could pass without proving anything. The tests are locked without the check.");
+              this.log(id, "warning", "Red-before-green check skipped", `${state.startedOutside ? "The change was taken over with ticked tasks, so code for it may already exist and" : "This change's branch already holds an implementation from an earlier run, so"} new tests could pass without proving anything. The tests are locked without the check.`);
               break;
             }
             const mismatches = (await this.noteGenerated(id, () => this.redGreen(id, out, labels, testCommand, testFiles, signal))).filter((c) => c.result === "mismatch");
@@ -998,8 +1299,8 @@ export class Engine {
     return checks;
   }
 
-  /** `openspec validate --strict` gate. Invalid specs go back to the tasks agent up to twice, then to a human. */
-  private async validateSpec(id: string, signal: AbortSignal) {
+  /** `openspec validate --strict` gate. Invalid specs go back to the agent of the step that wrote them up to twice, then to a human. */
+  private async validateSpec(id: string, phase: "propose" | "tasks", signal: AbortSignal) {
     for (let attempt = 0; ; attempt++) {
       const { change } = this.ctx(id);
       const v = await validateChange(change.worktreePath, change.slug);
@@ -1014,9 +1315,10 @@ export class Engine {
         throw new Halt("needs_attention", "The spec does not pass `openspec validate --strict`; see Activity for the issues");
       }
       this.store.updateState(id, {
-        feedback: `\`openspec validate ${change.slug} --strict\` failed. Fix every issue in the change's artifacts (proposal, specs, design, tasks), then return the tasks again:\n${v.issues.map((i) => `- ${i}`).join("\n")}`,
+        feedbackFrom: "validation",
+        feedback: `\`openspec validate ${change.slug} --strict\` failed. Fix every issue in the change's artifacts (proposal, specs, design, tasks):\n${v.issues.map((i) => `- ${i}`).join("\n")}`,
       });
-      await this.agentPhase(id, "tasks", change.pipeline.phases.tasks, signal);
+      await this.agentPhase(id, phase, change.pipeline.phases[phase], signal);
     }
   }
 
@@ -1196,17 +1498,34 @@ export class Engine {
   }
 
   /**
-   * The spec phases (explore → propose → design → tasks) continue one agent session when consecutive phases use the
-   * same agent and model, so later phases don't re-read the code the earlier ones already studied.
+   * The spec phases (propose → design → tasks) continue one agent session, so later phases don't re-read the code the
+   * earlier ones already studied. Only while the session's cache can still be read: same agent, model and effort, and
+   * the previous run ended less than 50 minutes ago (the cache lives an hour). Otherwise the whole session would be
+   * written to the cache again, which costs more than a fresh start from the documents. Explore has another answer
+   * format and ends at a checkpoint, so nothing continues it.
    */
-  private specSession(id: string, phase: AgentPhase, cfg: AgentConfig): string | undefined {
+  private specSession(id: string, phase: AgentPhase, cfg: AgentConfig, key: string): string | undefined {
     if (!SPEC_CHAIN.includes(phase) || phase === "explore" || cfg.agent === "fake") return undefined;
     const prev = this.store
       .listRuns(id)
       .filter((r) => r.status === "succeeded" && r.sessionId)
       .at(-1);
-    if (!prev || !SPEC_CHAIN.includes(prev.phase as AgentPhase) || prev.agent !== cfg.agent || prev.model !== cfg.model) return undefined;
+    if (!prev || !SPEC_CHAIN.includes(prev.phase as AgentPhase) || prev.phase === "explore") return undefined;
+    if (this.ctx(id).state.sessionKey !== key) return undefined;
+    if (prev.agent !== cfg.agent || prev.model !== cfg.model || prev.effort !== cfg.effort) return undefined;
+    if (!prev.endedAt || Date.now() - prev.endedAt > SESSION_MAX_AGE_MS) return undefined;
     return prev.sessionId;
+  }
+
+  /** What the session to continue was charged so far. A session from before this was kept has it in its runs' last total. */
+  private sessionUsage(id: string, sessionId: string): Usage {
+    const { state } = this.ctx(id);
+    if (state.session?.id === sessionId) {
+      const { costUsd, tokensIn, tokensCached, tokensOut } = state.session;
+      return { costUsd, tokensIn, tokensCached, tokensOut };
+    }
+    const last = this.store.listRuns(id).filter((r) => r.sessionId === sessionId).at(-1);
+    return last ? { costUsd: last.costUsd, tokensIn: last.tokensIn, tokensCached: last.tokensCached ?? 0, tokensOut: last.tokensOut } : NO_USAGE;
   }
 
   private async agentPhase<P extends AgentPhase>(
@@ -1221,42 +1540,71 @@ export class Engine {
     const decisions = this.store.listDecisions(id);
     const adapter = adapters[cfg.agent];
     const run = this.store.startRun({ changeId: id, phase, iteration: change.iteration, agent: cfg.agent, model: cfg.model, effort: cfg.effort });
-    this.log(id, "status", `${PHASE_LABEL[phase]} started`, `${cfg.agent}${cfg.model ? ` · ${cfg.model}` : ""} · effort ${cfg.effort}`, run.id);
+    this.log(id, "status", `${phaseLabel(change, phase)} started`, `${cfg.agent}${cfg.model ? ` · ${cfg.model}` : ""} · effort ${cfg.effort}`, run.id);
 
-    const guide = await openspecGuide(phase, change.type, change.worktreePath, change.slug);
-    const resumeSessionId = this.specSession(id, phase, cfg);
+    this.setStep(id, null);
+
+    const given = profileFor(this.store, project, roleOf(phase), change.worktreePath);
+    const systemPrompt = systemPromptFor(roleOf(phase), given);
+    const sessionKey = sha(systemPrompt);
+    if (given.global || given.project || given.skills.length)
+      this.log(id, "status", given.global || given.project ? "Using your instructions" : "Skills offered", given.skills.length ? `Skills: ${given.skills.map((s) => s.name).join(", ")}` : "", run.id);
+    for (const name of given.missing) this.log(id, "warning", `The skill "${name}" wasn't found`, "The step runs without it. Change the agent's skills on the Agents page.", run.id);
+    const guide = await openspecGuide(phase, change);
+    const resumeSessionId = this.specSession(id, phase, cfg, sessionKey);
     if (resumeSessionId) this.log(id, "status", "Continuing the previous spec session", "Keeps what the agent already read, instead of exploring the code again.", run.id);
     const parent = await this.parentContext(change, project);
     const related = phase === "explore" || phase === "propose" ? await relatedCapabilities(project, change.title, change.request) : undefined;
     const gates = phase === "review" ? latestGates(this.store.listRuns(id)) : undefined;
-    const prompt = buildPrompt(phase, { project, change, state, decisions, baseCommit: change.baseCommit, guide, parent, related, gates });
+    const dir = join(change.worktreePath, changeDir(change));
+    const docs = phase === "tests" || phase === "implement" || phase === "review" ? await changeDocsBlock(dir, changeDir(change)) : undefined;
+    const diff = phase === "review" ? await diffBlock(change.worktreePath, change.baseCommit) : undefined;
+    const writes = documentsOf(phase, change);
+    const existing = writes.length ? (await changeDocs(dir)).filter((f) => writes.some((w) => f.startsWith(w))) : [];
+    const ctx = { project, change, state, decisions, baseCommit: change.baseCommit, guide, parent, related, gates, docs, diff, existing };
+    // What both attempts used together, so the run's figures add up to the change's.
+    let spent = NO_USAGE;
+    let sessionId = "";
+    const charge = (u: Usage & { sessionId?: string }, before: Usage) => {
+      spent = addUsage(spent, u);
+      if (u.sessionId) {
+        sessionId = u.sessionId;
+        this.store.updateState(id, { session: { id: u.sessionId, ...addUsage(before, u) }, sessionKey });
+      }
+      this.store.addUsage(id, u);
+    };
     const exec = async () => {
       let lastErr: unknown;
       // One retry for transient/parse failures; a second failure is real.
       for (let attempt = 1; attempt <= 2; attempt++) {
+        // A failed resume (e.g. the session is gone) falls back to a fresh session on the retry.
+        const resume = attempt === 1 ? resumeSessionId : undefined;
+        const prompt = buildPrompt(phase, { ...ctx, continued: !!resume });
+        const before = resume ? this.sessionUsage(id, resume) : NO_USAGE;
         try {
           const res = await adapter.run({
             phase,
             cwd: change.worktreePath,
             additionalDirectories: project.extraRepos,
-            systemPrompt: SYSTEM_PROMPT,
-            // A failed resume (e.g. the session is gone) falls back to a fresh session on the retry.
-            resumeSessionId: attempt === 1 ? resumeSessionId : undefined,
+            systemPrompt,
+            resumeSessionId: resume,
+            sessionUsage: resume ? before : undefined,
             prompt: attempt === 1 ? prompt : `${prompt}\n\nYour previous attempt failed: ${String((lastErr as Error)?.message ?? lastErr)}. Make sure to finish with valid JSON.`,
             outputSchema: outputJsonSchema(phase),
             config: cfg,
             readOnly,
             docs: wantsDocs(change.type, phase),
             signal,
-            meta: { changeSlug: change.slug, iteration: change.iteration, changeDir: changeDir(change), changeType: change.type },
+            meta: { changeSlug: change.slug, iteration: change.iteration, changeDir: changeDir(change), changeType: change.type, depth: change.depth },
             onEvent: (e) => this.log(id, e.kind, e.title, e.body ?? "", run.id),
+            onStep: (s) => this.setStep(id, { ...s, at: Date.now(), eventId: null }),
           });
-          this.store.addUsage(id, res);
-          return { res, output: parseOutput(phase, res.output) };
+          charge(res, before);
+          return parseOutput(phase, res.output);
         } catch (err) {
           if (signal.aborted) throw err;
-          const partial = (err as { partial?: { costUsd: number; tokensIn: number; tokensOut: number } }).partial;
-          if (partial) this.store.addUsage(id, partial);
+          const partial = (err as { partial?: Usage & { sessionId?: string } }).partial;
+          if (partial) charge(partial, before);
           lastErr = err;
           this.log(id, "warning", `Attempt ${attempt} failed`, err instanceof Error ? err.message : String(err), run.id);
         }
@@ -1265,21 +1613,25 @@ export class Engine {
     };
 
     try {
-      const { res, output } = await this.agentQueues[cfg.agent].add(exec, { signal }) as Awaited<ReturnType<typeof exec>>;
+      const output = (await this.agentQueues[cfg.agent].add(exec, { signal })) as Awaited<ReturnType<typeof exec>> & { tasks?: SpecTask[] };
+      // The tasks shown in Specloop and the pull request come from the document, not from the agent's answer.
+      if (writes.includes("tasks.md")) output.tasks = parseTasks(await readFile(join(dir, "tasks.md"), "utf8").catch(() => ""));
+      const notes = (output as { handoff?: string }).handoff?.trim().slice(0, HANDOFF_MAX);
+      if (notes) this.store.updateState(id, { handoff: { ...this.ctx(id).state.handoff, [phase]: notes } });
       for (const d of (output as { decisions?: Array<{ question: string; decision: string; rationale: string; confidence: number }> }).decisions ?? []) {
         this.store.addDecision({ changeId: id, phase, ...d, confidence: Math.max(0, Math.min(1, d.confidence)) });
       }
-      this.store.finishRun(run.id, { status: "succeeded", output, sessionId: res.sessionId, costUsd: res.costUsd, tokensIn: res.tokensIn, tokensOut: res.tokensOut });
-      this.log(id, "status", `${PHASE_LABEL[phase]} finished`, summarize(phase, output), run.id);
+      this.store.finishRun(run.id, { status: "succeeded", output, sessionId, ...spent });
+      this.log(id, "status", `${phaseLabel(change, phase)} finished`, summarize(phase, output), run.id);
       return Object.assign(output as PhaseOutput<P>, { runId: run.id });
     } catch (err) {
       const reason = this.active.get(id)?.reason;
       if (signal.aborted || reason) {
-        this.store.finishRun(run.id, { status: "cancelled" });
+        this.store.finishRun(run.id, { status: "cancelled", sessionId, ...spent });
         throw new Interrupted(reason ?? "pause");
       }
-      this.store.finishRun(run.id, { status: "failed", error: err instanceof Error ? err.message : String(err) });
-      throw new Halt("needs_attention", `${PHASE_LABEL[phase]} failed: ${err instanceof Error ? err.message : String(err)}`);
+      this.store.finishRun(run.id, { status: "failed", sessionId, ...spent, error: err instanceof Error ? err.message : String(err) });
+      throw new Halt("needs_attention", `${phaseLabel(change, phase)} failed: ${err instanceof Error ? err.message : String(err)}`);
     }
   }
 }
@@ -1291,23 +1643,43 @@ async function untracked(cwd: string): Promise<string[]> {
 }
 
 const SPEC_CHAIN: AgentPhase[] = ["explore", "propose", "design", "tasks"];
+const SESSION_MAX_AGE_MS = 50 * 60_000;
+
+const proposalReady = (change: Change) =>
+  new Halt("awaiting_approval", `${change.depth === "quick" ? "Spec" : "Proposal"} ready: accept it, edit it, or ask for changes`, "proposal");
+
+/** The documents (or folders of them) a step writes in the change's folder. */
+function documentsOf(phase: AgentPhase, change: Pick<Change, "type" | "depth">): string[] {
+  const deltas = presetOf(change.type).deltaSpecs;
+  switch (phase) {
+    case "propose":
+      return change.depth === "quick" ? ["proposal.md", "specs/", "design.md", "tasks.md"] : ["proposal.md"];
+    case "design":
+      return deltas === "design" ? ["specs/", "design.md"] : ["design.md"];
+    case "tasks":
+      return deltas === "tasks" ? ["specs/", "tasks.md"] : ["tasks.md"];
+    default:
+      return [];
+  }
+}
 
 /**
  * What OpenSpec tells each phase: authoring instructions (with the project's context and rules from
  * openspec/config.yaml) for spec phases, apply instructions for implementation, and the project context otherwise.
  */
-async function openspecGuide(phase: AgentPhase, type: ChangeType, cwd: string, slug: string): Promise<string> {
-  const both = async (a: "specs" | "design" | "tasks", b: "specs" | "design" | "tasks") =>
-    (await Promise.all([artifactInstructions(cwd, a, slug), artifactInstructions(cwd, b, slug)])).filter(Boolean).join("\n\n");
+async function openspecGuide(phase: AgentPhase, { type, depth, worktreePath: cwd, slug }: Change): Promise<string> {
+  const all = async (...artifacts: ("proposal" | "specs" | "design" | "tasks")[]) =>
+    (await Promise.all(artifacts.map((a) => artifactInstructions(cwd, a, slug)))).filter(Boolean).join("\n\n");
   // The step that writes the delta specs gets OpenSpec's specs instructions too.
   const specs = presetOf(type).deltaSpecs;
   switch (phase) {
     case "propose":
-      return artifactInstructions(cwd, "proposal", slug);
+      if (depth !== "quick") return artifactInstructions(cwd, "proposal", slug);
+      return all("proposal", ...(specs === "none" ? [] : ["specs" as const]), ...(presetOf(type).skip.includes("design") ? [] : ["design" as const]), "tasks");
     case "design":
-      return specs === "design" ? both("specs", "design") : artifactInstructions(cwd, "design", slug);
+      return specs === "design" ? all("specs", "design") : artifactInstructions(cwd, "design", slug);
     case "tasks":
-      return specs === "tasks" ? both("specs", "tasks") : artifactInstructions(cwd, "tasks", slug);
+      return specs === "tasks" ? all("specs", "tasks") : artifactInstructions(cwd, "tasks", slug);
     case "implement":
       return applyInstructions(cwd, slug);
     default:
@@ -1326,6 +1698,8 @@ function summarize(phase: AgentPhase, o: unknown): string {
   switch (phase) {
     case "tasks":
       return `${(out.tasks as unknown[]).length} tasks`;
+    case "propose":
+      return `${out.summary ?? ""}${out.tasks ? `\n${(out.tasks as unknown[]).length} tasks` : ""}`;
     case "tests":
       return `${(out.testFiles as unknown[]).length} test file(s) · ${out.testCommand}`;
     case "review":
@@ -1335,10 +1709,34 @@ function summarize(phase: AgentPhase, o: unknown): string {
   }
 }
 
+/** Whether a folder under openspec/changes/archive (`<date>-<slug>`) is the archived copy of a change. */
+const archiveOf = (folder: string, slug: string) => folder.replace(/^\d{4}-\d{2}-\d{2}-/, "") === slug;
+
+/** Names taken by change folders on the base branch or in the project's checkout. */
+export async function takenNames(project: Pick<Project, "repoPath" | "baseBranch">): Promise<Set<string>> {
+  const dir = join(project.repoPath, "openspec", "changes");
+  const here = existsSync(dir) ? (await readdir(dir, { withFileTypes: true })).filter((e) => e.isDirectory()).map((e) => e.name) : [];
+  const base = await git(project.repoPath, ["ls-tree", "-d", "--name-only", project.baseBranch, "--", "openspec/changes/"]).catch(() => "");
+  return new Set([...here, ...base.split("\n").map((d) => d.split("/").pop()!)]);
+}
+
+/** A name for a new change that no open change of the project has; a taken one gets a number. Call right before inserting. */
+export function freeSlug(store: Store, projectId: string, title: string, taken: Set<string>): string {
+  const open = new Set(store.listChanges(projectId).filter((c) => c.delivery !== "shipped" && c.status !== "cancelled").map((c) => c.slug));
+  const slug = slugify(title);
+  for (let n = 1; ; n++) {
+    const name = n === 1 ? slug : `${slug}-${n}`;
+    if (!taken.has(name) && !open.has(name)) return name;
+  }
+}
+
 /** The branch a change works on: the one it has, or the one it will get when it first runs. */
 export const branchOf = (c: { branch?: string; slug: string; id: string }) => c.branch || `specloop/${c.slug}-${c.id.slice(0, 4)}`;
 
-/** A new change's row. Whether it explores follows its type (only a Feature takes `explore` as asked). */
+/**
+ * A new change's row. Whether it explores follows its type and depth (only a Full Feature takes `explore` as asked).
+ * A Quick change gets the pipeline with Quick's caps, unless `ownPipeline` says it was chosen for this change.
+ */
 export function newChangeRow(
   project: Project,
   title: string,
@@ -1347,9 +1745,13 @@ export function newChangeRow(
   explore = false,
   type: ChangeType = "feature",
   issue?: { number: number; url: string },
+  asked: Depth = "full",
+  ownPipeline = false,
 ) {
   const now = Date.now();
-  const explores = exploreFor(type, explore);
+  const depth = depthFor(type, asked);
+  const explores = exploreFor(type, explore, depth);
+  const capped = depth === "quick" && !ownPipeline;
   return {
     id: Math.random().toString(36).slice(2, 12),
     projectId: project.id,
@@ -1357,14 +1759,16 @@ export function newChangeRow(
     title,
     request,
     status: "queued" as const,
-    phase: changePhases({ type, explore: explores })[0],
+    phase: changePhases({ type, explore: explores, depth })[0],
     explore: explores,
     type,
+    depth,
+    specsOnBase: project.specsOnBase && presetOf(type).delivers,
     iteration: 0,
     issueNumber: issue?.number ?? null,
     issueUrl: issue?.url ?? "",
-    pipeline,
-    state: emptyState() as EngineState,
+    pipeline: capped ? quickPipeline(pipeline) : pipeline,
+    state: { ...emptyState(), fullPipeline: capped ? pipeline : null } as EngineState,
     createdAt: now,
     updatedAt: now,
   };

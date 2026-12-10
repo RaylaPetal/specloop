@@ -1,5 +1,6 @@
-import { deliveryRefusal, LOW_CONFIDENCE, type Change, type ChangeDetail, type PhaseOutput, type PhaseRun } from "@specloop/shared";
+import { deliveryRefusal, LOW_CONFIDENCE, parseTasks, type Change, type ChangeDetail, type SpecRunOutput, type PhaseOutput, type PhaseRun } from "@specloop/shared";
 import { commentOnIssue } from "./github.js";
+import { changeDocsSource, readDocs } from "./openspec.js";
 import { exec, git } from "./shell.js";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -32,12 +33,15 @@ export async function pushAndOpenPr(store: Store, id: string): Promise<{ url: st
     if (!project) throw new PrError("Project no longer exists");
     if (!change.branch) throw new PrError("This change has no branch");
     store.addEvent(id, null, "command", `Pushing ${change.branch}`);
+    // A change taken over with its tasks written has no step that returned them.
+    const source = await changeDocsSource(change, project);
+    const tasks = parseTasks((source ? await readDocs(source) : {})["tasks.md"] ?? "");
     const pr = await pushBranchAndOpenPr({
       repo: project.repoPath,
       branch: change.branch,
       base: project.baseBranch,
       title: change.title,
-      body: () => buildPrBody(changeDetail(store, change)),
+      body: () => buildPrBody(changeDetail(store, change), tasks),
     });
     store.updateChange(id, { prUrl: pr.url, prState: "open" });
     store.addEvent(id, null, "status", pr.created ? "Pull request opened" : "Pushed to the open pull request", pr.url);
@@ -128,23 +132,27 @@ function changeDetail(store: Store, change: Change): ChangeDetail {
     checkpoints: store.listCheckpoints(change.id),
     behind: null, // not used for the PR description
     unpushed: false,
+    baseSpecCommits: 0,
+    lastStep: null,
+    taskProgress: null,
     parent: change.parentId ? store.link(change.parentId) : null,
     followUps: [],
   };
 }
 
-function lastOutput<P extends "propose" | "tasks" | "review">(runs: PhaseRun[], phase: P): PhaseOutput<P> | null {
+function lastOutput<P extends "propose" | "tasks" | "review">(runs: PhaseRun[], phase: P): (P extends "review" ? PhaseOutput<P> : SpecRunOutput) | null {
   const run = [...runs].reverse().find((r) => r.phase === phase && r.status === "succeeded" && r.output);
-  return (run?.output as PhaseOutput<P>) ?? null;
+  return (run?.output as never) ?? null;
 }
 
 const oneLine = (s: string) => s.replace(/\s+/g, " ").trim();
 
 /** Markdown PR description built from the spec, the final test runs, the review and the decisions. */
-export function buildPrBody({ change, runs, testRuns, decisions, lockedFiles }: ChangeDetail): string {
+export function buildPrBody({ change, runs, testRuns, decisions, lockedFiles }: ChangeDetail, written: { id: string; title: string }[] = []): string {
   const out: string[] = [];
   const proposal = lastOutput(runs, "propose");
-  const tasks = lastOutput(runs, "tasks");
+  // A Quick change writes its tasks in the proposal step.
+  const tasks = lastOutput(runs, "tasks")?.tasks ?? proposal?.tasks ?? written;
   const review = lastOutput(runs, "review");
 
   out.push("## Summary", "");
@@ -155,9 +163,9 @@ export function buildPrBody({ change, runs, testRuns, decisions, lockedFiles }: 
     out.push("<details><summary>Original request</summary>", "", change.request.trim(), "", "</details>", "");
   }
 
-  if (tasks?.tasks.length) {
+  if (tasks?.length) {
     out.push("## Tasks", "");
-    for (const t of tasks.tasks) out.push(`- [x] **${t.id}** ${oneLine(t.title)}`);
+    for (const t of tasks) out.push(`- [x] **${t.id}** ${oneLine(t.title)}`);
     out.push("");
   }
 

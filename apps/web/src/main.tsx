@@ -5,11 +5,13 @@ import { createRootRoute, createRoute, createRouter, RouterProvider } from "@tan
 import "./styles.css";
 import { initTheme } from "./theme";
 import { Shell } from "./components/Shell";
+import { Agents, agentsSearch } from "./pages/Agents";
 import { Board, boardSearch } from "./pages/Board";
 import { ChangePage, changeSearch } from "./pages/ChangePage";
 import { Inbox, inboxSearch } from "./pages/Inbox";
 import { Insights, insightsSearch } from "./pages/Insights";
 import { Projects } from "./pages/Projects";
+import { RepoChangePage } from "./pages/RepoChange";
 import { Settings } from "./pages/Settings";
 import { Specs, specsSearch } from "./pages/Specs";
 
@@ -21,6 +23,7 @@ const routes = [
   createRoute({ getParentRoute: () => rootRoute, path: "/", component: Board, validateSearch: boardSearch }),
   createRoute({ getParentRoute: () => rootRoute, path: "/insights", component: Insights, validateSearch: insightsSearch }),
   createRoute({ getParentRoute: () => rootRoute, path: "/specs", component: Specs, validateSearch: specsSearch }),
+  createRoute({ getParentRoute: () => rootRoute, path: "/agents", component: Agents, validateSearch: agentsSearch }),
   createRoute({ getParentRoute: () => rootRoute, path: "/projects", component: Projects }),
   createRoute({ getParentRoute: () => rootRoute, path: "/settings", component: Settings }),
 ];
@@ -34,7 +37,15 @@ const changeRoute = createRoute({
     return <ChangePage key={id} id={id} initialTab={tab} />;
   },
 });
-const router = createRouter({ routeTree: rootRoute.addChildren([...routes, changeRoute]) });
+const repoChangeRoute = createRoute({
+  getParentRoute: () => rootRoute,
+  path: "/projects/$id/changes/$slug",
+  component: function RepoChangeRoute() {
+    const { id, slug } = repoChangeRoute.useParams();
+    return <RepoChangePage key={`${id}/${slug}`} projectId={id} slug={slug} />;
+  },
+});
+const router = createRouter({ routeTree: rootRoute.addChildren([...routes, changeRoute, repoChangeRoute]) });
 
 declare module "@tanstack/react-router" {
   interface Register {
