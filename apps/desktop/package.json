@@ -1,6 +1,6 @@
 {
   "name": "@specloop/desktop",
-  "version": "0.2.4",
+  "version": "0.3.0",
   "private": true,
   "description": "Specloop desktop app: the Specloop server and UI in an Electron window.",
   "homepage": "https://github.com/RaylaPetal/specloop",
