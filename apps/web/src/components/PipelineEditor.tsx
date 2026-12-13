@@ -126,7 +126,7 @@ const PRESETS: Preset[] = [
   {
     id: "economy",
     label: "Economy",
-    hint: "Sonnet everywhere",
+    hint: "Sonnet everywhere: the one for Pro and other usage plans",
     claude: (p) => ({ model: "sonnet", effort: p === "tasks" || p === "review" ? "low" : "medium" }),
   },
   {
@@ -250,8 +250,11 @@ export function PipelineEditor({ value, onChange, agents, show = "all" }: { valu
         </>
       )}
 
+      <LoopProfile value={value} onChange={onChange} />
+
       <div className="grid gap-x-4 gap-y-3 sm:grid-cols-3">
         <NumberField label="Fix rounds" value={loop.maxIterations} min={1} max={20} onChange={(n) => setLoop({ maxIterations: n })} hint="Implement → verify → review rounds before it asks you" />
+        <NumberField label="Review rounds" value={loop.maxReviewRounds} min={0} max={10} onChange={(n) => setLoop({ maxReviewRounds: n })} hint="Times the reviewer can send code back. Then it finishes with the open issues left as diff comments" />
         <NumberField label="Passing runs" value={loop.consistencyRuns} min={1} max={10} onChange={(n) => setLoop({ consistencyRuns: n })} hint="The full suite must pass this many times in a row" />
         <label className="block">
           <span className="mb-1 block text-sm font-medium">Cost cap per change</span>
@@ -269,6 +272,18 @@ export function PipelineEditor({ value, onChange, agents, show = "all" }: { valu
           </span>
           <span className="mt-1 block text-xs text-ink-faint">Stops and asks you once a change spends this much</span>
         </label>
+        <label className="block">
+          <span className="mb-1 block text-sm font-medium">Task limit</span>
+          <Input
+            type="number"
+            min={1}
+            step={1}
+            value={loop.maxTasks ?? ""}
+            placeholder="No limit"
+            onChange={(e) => setLoop({ maxTasks: e.target.value ? Math.max(1, Math.round(Number(e.target.value))) : null })}
+          />
+          <span className="mt-1 block text-xs text-ink-faint">Stops after planning when the task list is longer, so you can split the change</span>
+        </label>
       </div>
 
       <div>
@@ -278,6 +293,48 @@ export function PipelineEditor({ value, onChange, agents, show = "all" }: { valu
           <Toggle checked={loop.approvalGate} onChange={(v) => setLoop({ approvalGate: v })} title="Approve the spec" hint="Pause after the task list, before tests and code" />
         </div>
       </div>
+    </div>
+  );
+}
+
+type LoopPreset = { id: string; label: string; hint: string; loop: Pick<PipelineConfig["loop"], "maxIterations" | "maxReviewRounds" | "maxTasks" | "maxCostUsd"> };
+
+/**
+ * One-click loop profiles. The fix and review rounds, and how big a change gets, are what decide what it spends;
+ * passing runs are Specloop's own test runs and cost no tokens.
+ */
+const LOOP_PRESETS: LoopPreset[] = [
+  {
+    id: "lean",
+    label: "Lean",
+    hint: "For Pro and other usage plans: fewer rounds, one review follow-up, stops on big plans and at $8. Pair it with the Economy profile on the Agents page",
+    loop: { maxIterations: 3, maxReviewRounds: 1, maxTasks: 12, maxCostUsd: 8 },
+  },
+  {
+    id: "thorough",
+    label: "Thorough",
+    hint: "More fix and review rounds, no limits",
+    loop: { maxIterations: 5, maxReviewRounds: 2, maxTasks: null, maxCostUsd: null },
+  },
+];
+
+function LoopProfile({ value, onChange }: { value: PipelineConfig; onChange: (p: PipelineConfig) => void }) {
+  const active = LOOP_PRESETS.find((pr) => (Object.keys(pr.loop) as (keyof LoopPreset["loop"])[]).every((k) => value.loop[k] === pr.loop[k]));
+  return (
+    <div className="flex flex-wrap items-center gap-2">
+      <span className="mr-1 text-sm font-medium">Usage</span>
+      {LOOP_PRESETS.map((pr) => (
+        <button
+          key={pr.id}
+          type="button"
+          onClick={() => onChange({ ...value, loop: { ...value.loop, ...pr.loop } })}
+          title={pr.hint}
+          className={cn("rounded-full border px-3 py-1 text-sm", active?.id === pr.id ? "border-draft bg-draft-soft font-medium text-draft" : "border-rule-strong text-ink-soft hover:border-ink-soft hover:text-ink")}
+        >
+          {pr.label}
+        </button>
+      ))}
+      <span className="text-xs text-ink-faint">{active ? active.hint : "Custom"}.</span>
     </div>
   );
 }

@@ -115,7 +115,7 @@ describe("diff review comments", () => {
 
   it("runs a round even when the change already used all its automatic fix rounds", async () => {
     const { store, call, change } = await finished("limit", 2, "needs_attention");
-    expect(change.error).toMatch(/Reached 2 iterations/);
+    expect(change.error).toMatch(/Used all 2 fix rounds and the acceptance tests still fail/);
     await call("POST", "/comments", { file: "src/slugify.js", line: 1, lineText: "x", body: "Rename it" });
     expect((await call("POST", "/review", {})).status).toBe(200);
     const done = await until(store, change.id, ["done", "failed", "needs_attention"]);

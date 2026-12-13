@@ -122,6 +122,7 @@ function changeDetail(store: Store, change: Change): ChangeDetail {
   return {
     change,
     project: store.getProject(change.projectId)!,
+    roundLimit: null,
     disputes: [],
     runs: store.listRuns(change.id),
     testRuns: store.listTestRuns(change.id),

@@ -33,6 +33,7 @@ import {
   type Depth,
   type Phase,
   type PhaseOutput,
+  type RoundLimit,
   type SpecTask,
   type Project,
   type LastStep,
@@ -43,7 +44,7 @@ import {
 } from "@specloop/shared";
 import { adapters, AgentError, tail } from "./agents/index.js";
 import { addUsage, NO_USAGE, type Usage } from "./agents/types.js";
-import { changeDocs, changeDocsBlock, diffBlock } from "./context.js";
+import { changeDocs, changeDocsBlock, diffBlock, followUpDiffBlock } from "./context.js";
 import { isInside, removeDir, toPosix } from "./fsutil.js";
 import { emptyState, type EngineState } from "./db.js";
 import { failureSignature, readReports } from "./junit.js";
@@ -243,6 +244,7 @@ export class Engine {
     const cap = row?.pipeline.loop.maxCostUsd;
     // Resuming after hitting the cost cap allows another cap's worth of spend.
     if (row && cap && row.costUsd - row.state.costCapBase >= cap) this.store.updateState(id, { costCapBase: row.costUsd });
+    this.store.updateState(id, { limitHit: "" });
     this.store.closeCheckpoint(id, "resumed");
     this.store.updateChange(id, { status: "queued", error: "" });
     this.enqueue(id);
@@ -372,7 +374,7 @@ export class Engine {
       });
       this.store.updateChange(id, { phase, iteration: 0, lockCommit: "", ...(phase === "explore" ? { explore: true } : {}) });
     } else {
-      this.store.updateState(id, { stallCount: 0, lastSignature: "" });
+      this.store.updateState(id, { stallCount: 0, lastSignature: "", reviewIssues: [], reviewedCommit: "", autoReviewRounds: 0 });
       this.store.updateChange(id, { phase });
     }
     this.store.updateState(id, { instruction: instruction.trim() });
@@ -630,6 +632,11 @@ export class Engine {
       feedback: reviewFeedback(note, pending),
       reviewRound: round,
       iterationBase: change.iteration,
+      limitHit: "",
+      // The maintainer's round starts the reviewer afresh.
+      reviewIssues: [],
+      reviewedCommit: "",
+      autoReviewRounds: 0,
       lastSignature: "",
       stallCount: 0,
       verifyOnly: false,
@@ -1086,6 +1093,7 @@ export class Engine {
           const what = quick ? "spec" : "proposal";
           await this.commitSpec(id, `specloop(${change.slug}): ${revision ? `revise ${what}` : quick ? "spec" : "propose"}`);
           this.store.updateChange(id, { phase: nextPhase(change, "propose")! });
+          if (quick) await this.checkSize(id, stopsAtProposal(change) && !state.proposalApproved);
           if (stopsAtProposal(change) && !state.proposalApproved) throw proposalReady(change);
           break;
         }
@@ -1101,6 +1109,7 @@ export class Engine {
           await this.validateSpec(id, "tasks", signal);
           await this.commitSpec(id, `specloop(${change.slug}): tasks`);
           this.store.updateChange(id, { phase: nextPhase(change, "tasks")! });
+          await this.checkSize(id, pipeline.loop.approvalGate && !state.tasksApproved);
           if (pipeline.loop.approvalGate && !state.tasksApproved)
             throw new Halt("awaiting_approval", "Spec ready: waiting for approval before tests and implementation", "tasks");
           break;
@@ -1207,17 +1216,40 @@ export class Engine {
         }
 
         case "review": {
+          if (state.finishAsIs) {
+            // The maintainer finished it at the fix-round limit: no more review, the last one's issues become comments.
+            const open = lastReviewIssues(this.store.listRuns(id));
+            this.log(id, "status", "Finished as is", open.length ? `The reviewer's ${open.length} open issue(s) are on the diff as comments.` : "");
+            await this.finishWithOpenIssues(id, open, `Done: finished as is. All acceptance tests pass${open.length ? `; the reviewer's ${open.length} open issue(s) are on the diff as comments` : ""}. Branch ${change.branch}`);
+          }
           const out = await this.agentPhase(id, "review", pipeline.phases.review, signal, false, true);
           const blocking = out.issues.filter((i) => i.severity === "blocking");
+          // A follow-up may only block on its earlier issues and on what the fixes broke. Anything new it notices in
+          // code it already accepted is minor by its instructions, but goes to the maintainer as a diff comment.
+          if (state.reviewIssues.length)
+            for (const i of out.issues.filter((i) => i.severity === "minor"))
+              this.store.addComment({ changeId: id, file: i.file, line: 0, lineText: "", body: `Reviewer (noticed in a follow-up, not blocking): ${i.description}` });
           if (out.verdict === "approve" || blocking.length === 0) {
-            this.store.updateChange(id, { phase: "review" });
-            await this.archive(id);
-            throw new Halt("done", `Done: all acceptance tests pass and review approved. Branch ${change.branch}`);
+            await this.finishWithOpenIssues(id, [], `Done: all acceptance tests pass and review approved. Branch ${change.branch}`);
+          }
+          const rounds = state.autoReviewRounds;
+          if (rounds >= pipeline.loop.maxReviewRounds) {
+            // The tests pass and the reviewer has had its rounds: another one costs as much as the last and may find
+            // yet another thing. The maintainer decides whether the open issues are worth a review round.
+            this.log(id, "warning", `Review still asks for ${blocking.length} change(s) after ${rounds} fix round(s)`, blocking.map((i) => `- [${i.file}] ${i.description}`).join("\n"));
+            await this.finishWithOpenIssues(
+              id,
+              blocking,
+              `Done: all acceptance tests pass. The reviewer still has ${blocking.length} open issue(s) after ${rounds} fix round(s); they are on the diff as comments. Send them as a review round, or ship as is. Branch ${change.branch}`,
+            );
           }
           this.store.updateState(id, {
             feedback: `Reviewer requested changes:\n${blocking.map((i) => `- [${i.file}] ${i.description}`).join("\n")}`,
             lastSignature: "",
             stallCount: 0,
+            reviewIssues: blocking.map((i) => ({ file: i.file, description: i.description })),
+            reviewedCommit: (await git(change.worktreePath, ["rev-parse", "HEAD"])).trim(),
+            autoReviewRounds: rounds + 1,
           });
           await this.nextIteration(id, true);
           break;
@@ -1340,10 +1372,83 @@ export class Engine {
     }
   }
 
+  /** Finishes a change whose tests pass, leaving `open` review issues on the diff as comments for the maintainer. */
+  private async finishWithOpenIssues(id: string, open: ReviewIssue[], message: string): Promise<never> {
+    for (const i of open) this.store.addComment({ changeId: id, file: i.file, line: 0, lineText: "", body: `Reviewer: ${i.description}` });
+    this.store.updateState(id, { reviewIssues: [], reviewedCommit: "", autoReviewRounds: 0, finishAsIs: false, feedback: "" });
+    this.store.updateChange(id, { phase: "review" });
+    await this.archive(id);
+    throw new Halt("done", message);
+  }
+
+  /** What the change ran out of fix rounds on, while it waits for the maintainer; null otherwise. */
+  roundLimit(id: string): RoundLimit | null {
+    const row = this.store.getChangeRow(id);
+    if (!row || row.status !== "needs_attention") return null;
+    if (row.state.limitHit) return row.state.limitHit;
+    // Stopped by a version that didn't record it.
+    const m = /^Reached \d+ iterations without passing (review|tests)/.exec(row.error);
+    return m ? (m[1] as RoundLimit) : null;
+  }
+
+  /**
+   * At the fix-round limit with passing tests: finish without another review. The last review's blocking issues are
+   * left on the diff as comments, so the maintainer can still send them as a review round.
+   */
+  finishAsIs(id: string) {
+    if (this.active.has(id) || this.roundLimit(id) !== "review") throw new Error("Only a change whose tests pass and that used all its fix rounds on review can be finished as is");
+    this.store.updateState(id, { finishAsIs: true });
+    this.store.updateChange(id, { phase: "review" });
+    this.resume(id);
+  }
+
+  /** At the fix-round limit: allow one more implement → verify → review round, with an optional instruction. */
+  async oneMoreRound(id: string, instruction = "") {
+    const limit = this.roundLimit(id);
+    if (this.active.has(id) || !limit) throw new Error("This change hasn't used all its fix rounds");
+    const { change, state } = this.ctx(id);
+    const patch: Partial<EngineState> = { iterationBase: state.iterationBase + 1, stallCount: 0, lastSignature: "", escalated: false };
+    if (instruction.trim()) patch.instruction = instruction.trim();
+    // Changes stopped before reviews were followed up: the next review checks the last one's issues, not everything again.
+    if (limit === "review" && !state.reviewIssues.length) {
+      const open = lastReviewIssues(this.store.listRuns(id));
+      if (open.length) Object.assign(patch, { reviewIssues: open, reviewedCommit: (await git(change.worktreePath, ["rev-parse", "HEAD"])).trim() });
+    }
+    this.store.updateState(id, patch);
+    this.store.updateChange(id, { iteration: change.iteration + 1, phase: "implement" });
+    this.log(id, "status", "One more fix round", instruction.trim());
+    this.resume(id);
+  }
+
+  /**
+   * Stops for the maintainer when the task list is longer than the pipeline's `maxTasks`: a change that big costs a
+   * lot to test and build in one run, and reviews of it rarely settle. Resuming builds it as it is. When the change
+   * stops for the maintainer anyway (`stopping`), it only warns.
+   */
+  private async checkSize(id: string, stopping: boolean) {
+    const { change } = this.ctx(id);
+    const max = change.pipeline.loop.maxTasks;
+    if (!max) return;
+    const file = join(change.worktreePath, changeDir(change), "tasks.md");
+    const count = existsSync(file) ? countTasks(await readFile(file, "utf8")) : 0;
+    if (count <= max) return;
+    const why = `The task list has ${count} tasks, more than the ${max} set for one change.`;
+    const what = "Split it into smaller changes (cancel this one and start them, or follow it up), or let it go on as one.";
+    if (stopping) return this.log(id, "warning", why, what);
+    throw new Halt("needs_attention", `${why} ${what} Resume builds it as it is.`);
+  }
+
   private async nextIteration(id: string, fromReview = false) {
     const { change, state } = this.ctx(id);
     if (change.iteration - state.iterationBase >= change.pipeline.loop.maxIterations) {
-      throw new Halt("needs_attention", `Reached ${change.pipeline.loop.maxIterations} iterations without passing${fromReview ? " review" : " tests"}`);
+      this.store.updateState(id, { limitHit: fromReview ? "review" : "tests" });
+      const n = change.pipeline.loop.maxIterations;
+      throw new Halt(
+        "needs_attention",
+        fromReview
+          ? `Used all ${n} fix rounds: the acceptance tests pass, but the reviewer still asks for changes`
+          : `Used all ${n} fix rounds and the acceptance tests still fail`,
+      );
     }
     this.store.updateChange(id, { iteration: change.iteration + 1, phase: "implement" });
   }
@@ -1557,11 +1662,16 @@ export class Engine {
     const related = phase === "explore" || phase === "propose" ? await relatedCapabilities(project, change.title, change.request) : undefined;
     const gates = phase === "review" ? latestGates(this.store.listRuns(id)) : undefined;
     const dir = join(change.worktreePath, changeDir(change));
-    const docs = phase === "tests" || phase === "implement" || phase === "review" ? await changeDocsBlock(dir, changeDir(change)) : undefined;
-    const diff = phase === "review" ? await diffBlock(change.worktreePath, change.baseCommit) : undefined;
+    // A follow-up review reads only what changed since the reviewer asked for changes, and checks those requests.
+    const followUp = phase === "review" && state.reviewIssues.length && state.reviewedCommit
+      ? await followUpDiffBlock(change.worktreePath, change.baseCommit, state.reviewedCommit).catch(() => undefined)
+      : undefined;
+    const previousReview = followUp ? { issues: state.reviewIssues, round: state.autoReviewRounds } : undefined;
+    const docs = phase === "tests" || phase === "implement" || (phase === "review" && !followUp) ? await changeDocsBlock(dir, changeDir(change)) : undefined;
+    const diff = phase === "review" ? (followUp ?? (await diffBlock(change.worktreePath, change.baseCommit))) : undefined;
     const writes = documentsOf(phase, change);
     const existing = writes.length ? (await changeDocs(dir)).filter((f) => writes.some((w) => f.startsWith(w))) : [];
-    const ctx = { project, change, state, decisions, baseCommit: change.baseCommit, guide, parent, related, gates, docs, diff, existing };
+    const ctx = { project, change, state, decisions, baseCommit: change.baseCommit, guide, parent, related, gates, docs, diff, existing, previousReview };
     // What both attempts used together, so the run's figures add up to the change's.
     let spent = NO_USAGE;
     let sessionId = "";
@@ -1772,4 +1882,16 @@ export function newChangeRow(
     createdAt: now,
     updatedAt: now,
   };
+}
+
+/** Checkbox tasks (`- [ ]` or `- [x]`) in a tasks.md. */
+export const countTasks = (md: string) => md.split("\n").filter((l) => /^\s*[-*] \[[ xX]\]/.test(l)).length;
+
+type ReviewIssue = { file: string; description: string };
+
+/** The blocking issues of the change's last finished review. */
+function lastReviewIssues(runs: { phase: string; status: string; output: unknown }[]): ReviewIssue[] {
+  const last = runs.filter((r) => r.phase === "review" && r.status === "succeeded").at(-1);
+  const issues = (last?.output as { issues?: { severity: string; file: string; description: string }[] } | null)?.issues ?? [];
+  return issues.filter((i) => i.severity === "blocking").map((i) => ({ file: i.file, description: i.description }));
 }

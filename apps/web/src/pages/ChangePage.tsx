@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react";
 import { Link, useNavigate } from "@tanstack/react-router";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { CHANGE_TYPE_PRESETS, changePhases, gateOf, isPlanning, needsReview, phaseLabel, PIPELINE, type Change, type ChangeLink, type Phase } from "@specloop/shared";
+import { CHANGE_TYPE_PRESETS, changePhases, gateOf, isPlanning, needsReview, phaseLabel, PIPELINE, type Change, type ChangeLink, type Phase, type RoundLimit } from "@specloop/shared";
 import { ArrowLeft, Check, CornerDownRight, GitBranchPlus, Github, Pause, Play, RotateCcw, Trash2, X } from "lucide-react";
 import { api, useChangeStream } from "../api";
 import { Checkpoint } from "../components/Checkpoint";
@@ -159,7 +159,7 @@ export function ChangePage({ id, initialTab }: { id: string; initialTab?: Tab })
               <Pause size={15} /> Pause
             </Button>
           )}
-          {["paused", "needs_attention", "failed", "cancelled"].includes(s) && (
+          {["paused", "needs_attention", "failed", "cancelled"].includes(s) && !data.roundLimit && (
             <Button variant={s === "paused" ? "primary" : "outline"} onClick={() => act.mutate("resume")}>
               <Play size={15} /> Resume
             </Button>
@@ -185,7 +185,8 @@ export function ChangePage({ id, initialTab }: { id: string; initialTab?: Tab })
         </div>
       </header>
 
-      {(s === "needs_attention" || s === "failed" || gate === "tasks") && change.error && (
+      {data.roundLimit && <RoundLimitBanner change={change} limit={data.roundLimit} onCancel={stop} />}
+      {(s === "needs_attention" || s === "failed" || gate === "tasks") && change.error && !data.roundLimit && (
         <div className={cn("mb-4 rounded-lg border px-4 py-3 text-sm", s === "failed" ? "border-fail/40 bg-fail-soft text-fail" : "border-wait/40 bg-wait-soft text-wait-ink")}>
           <p className="font-medium">{change.error}</p>
           {s === "needs_attention" && (
@@ -364,6 +365,78 @@ function ChangeLinks({ parent, followUps }: { parent: ChangeLink | null; followU
 function rerunPhases(change: Change): Phase[] {
   const phases = changePhases(change);
   return CHANGE_TYPE_PRESETS[change.type].explore === "option" && change.depth === "full" && !phases.includes("explore") ? ["explore", ...phases] : phases;
+}
+
+/**
+ * The change used all its fix rounds. Resume would only run the same step into the same limit, so the banner offers
+ * what can actually move it on: finish it (when the tests pass), allow one more round, or cancel it.
+ */
+function RoundLimitBanner({ change, limit, onCancel }: { change: Change; limit: RoundLimit; onCancel: () => void }) {
+  const qc = useQueryClient();
+  const [moreOpen, setMoreOpen] = useState(false);
+  const finish = useMutation({
+    mutationFn: () => api.action(change.id, "finish"),
+    onSettled: () => qc.invalidateQueries({ queryKey: ["change", change.id] }),
+  });
+  const review = limit === "review";
+  return (
+    <div className="mb-4 rounded-lg border border-wait/40 bg-wait-soft px-4 py-3 text-sm text-wait-ink">
+      <p className="font-medium">{change.error}</p>
+      <p className="mt-1 opacity-80">
+        {review
+          ? "The code works as tested. Finish it as is: the reviewer's open issues stay on the Code changes tab as comments, to fix later or send as a review round. Or let it try one more round."
+          : "Look at the Tests tab for what still fails. Give it one more round (tell it what it's missing, if you can), rerun from an earlier step, or cancel it."}
+      </p>
+      <div className="mt-3 flex flex-wrap gap-2">
+        {review && (
+          <Button variant="primary" onClick={() => finish.mutate()} disabled={finish.isPending}>
+            <Check size={15} /> Finish as is
+          </Button>
+        )}
+        <Button variant={review ? "outline" : "primary"} onClick={() => setMoreOpen(true)}>
+          <Play size={15} /> One more round
+        </Button>
+        <Button variant="outline" onClick={onCancel}>
+          <X size={15} /> Cancel change
+        </Button>
+      </div>
+      {finish.error && <p className="mt-2 text-fail">{(finish.error as Error).message}</p>}
+      <OneMoreRoundDialog open={moreOpen} onClose={() => setMoreOpen(false)} change={change} limit={limit} />
+    </div>
+  );
+}
+
+function OneMoreRoundDialog({ open, onClose, change, limit }: { open: boolean; onClose: () => void; change: Change; limit: RoundLimit }) {
+  const qc = useQueryClient();
+  const [instruction, setInstruction] = useState("");
+  useEffect(() => setInstruction(""), [open]);
+  return (
+    <Dialog open={open} onClose={onClose} title="One more fix round">
+      <p className="text-sm text-ink-soft">
+        {limit === "review"
+          ? "The implement agent fixes what the last review asked for, then the tests run and the reviewer checks those fixes. If it still asks for changes, the change stops here again."
+          : "The implement agent gets the failing tests again, then they run again. If they still fail, the change stops here again."}
+      </p>
+      <label className="mt-4 block">
+        <span className="mb-1 block text-sm font-medium">Anything it should know? <span className="font-normal text-ink-faint">(optional)</span></span>
+        <Textarea rows={4} value={instruction} onChange={(e) => setInstruction(e.target.value)} placeholder="Only fix the restraint lookup; leave the config sync as it is…" />
+        <span className="mt-1 block text-xs text-ink-faint">Every later step of this change sees it, and it overrides what was decided before.</span>
+      </label>
+      <div className="mt-5 flex justify-end gap-2">
+        <Button variant="quiet" onClick={onClose}>Cancel</Button>
+        <Button
+          variant="primary"
+          onClick={async () => {
+            await api.action(change.id, "one-more-round", { instruction });
+            await qc.invalidateQueries({ queryKey: ["change", change.id] });
+            onClose();
+          }}
+        >
+          Run one more round
+        </Button>
+      </div>
+    </Dialog>
+  );
 }
 
 function RetryDialog({ open, onClose, id, current, change }: { open: boolean; onClose: () => void; id: string; current: Phase; change: Change }) {

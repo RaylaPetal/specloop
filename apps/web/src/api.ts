@@ -121,7 +121,7 @@ export const api = {
   diff: (id: string, o: { run?: string; file?: string } = {}) =>
     req<string>("GET", `/changes/${id}/diff?${new URLSearchParams(Object.entries(o).filter(([, v]) => v) as [string, string][])}`),
   files: (id: string) => req<ChangedFile[]>("GET", `/changes/${id}/files`),
-  action: (id: string, action: "pause" | "resume" | "cancel" | "approve", body?: unknown) =>
+  action: (id: string, action: "pause" | "resume" | "cancel" | "approve" | "finish" | "one-more-round", body?: unknown) =>
     req<Change>("POST", `/changes/${id}/${action}`, body ?? {}),
   continueAsFeature: (id: string, notes: string) => req<Change>("POST", `/changes/${id}/continue`, { notes }),
   requestChanges: (id: string, feedback: string) => req<Change>("POST", `/changes/${id}/request-changes`, { feedback }),

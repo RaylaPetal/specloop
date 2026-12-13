@@ -289,6 +289,7 @@ export function api(store: Store, engine: Engine, delivery?: DeliveryWatcher) {
       lockedFiles: store.getChangeRow(change.id)!.state.testFiles,
       testLabels: store.getChangeRow(change.id)!.state.testLabels,
       disputes: change.status === "needs_attention" ? store.getChangeRow(change.id)!.state.disputes : [],
+      roundLimit: engine.roundLimit(change.id),
       gateBaseline: store.getChangeRow(change.id)!.state.gateBaseline,
       checkpoints: store.listCheckpoints(change.id),
       behind: await behindBase(change, store.getProject(change.projectId)!).catch(() => null),
@@ -364,6 +365,8 @@ export function api(store: Store, engine: Engine, delivery?: DeliveryWatcher) {
     });
   action("pause", (id) => engine.pause(id));
   action("resume", (id) => engine.resume(id));
+  action("finish", (id) => engine.finishAsIs(id));
+  action("one-more-round", (id, body) => engine.oneMoreRound(id, typeof body.instruction === "string" ? body.instruction : ""));
   action("cancel", (id, body) => engine.cancel(id, body.removeSpec === true));
   action("approve", (id, body) => engine.approve(id, typeof body.notes === "string" ? body.notes : ""));
   // A finished spike goes on as a Feature that explored; its estimate becomes the Feature's (Explore included).

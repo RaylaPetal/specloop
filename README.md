@@ -428,7 +428,17 @@ so cost grows with the number of steps and the model's price. Specloop:
 - gives each phase only the tools it needs (no web tools, subagents or personal connectors; Context7 for the spec steps,
   tests and implementation), and puts the documents and the diff in the prompt;
 - runs only the steps a change's type needs (a bugfix skips Explore and Specs & design, a spike runs Explore only);
+- lets review settle: after the reviewer asks for changes, the next review checks those issues and the code changed
+  since, not the whole change again (a fresh full review finds something new every round). After **Review rounds**
+  (Settings, default 2) the change finishes with the reviewer's open issues left on the diff as comments: send them as a
+  review round, or ship as is. A change that uses all its **Fix rounds** stops with what you can do about it: *Finish
+  as is* when its tests pass (the last review's issues become diff comments), *One more round* (with an optional
+  instruction), or *Cancel*;
+- can stop after planning when the task list is longer than the **Task limit** (Settings), so a change too big for one
+  run can be split; resuming builds it as one;
 - can stop a change at a **cost cap** (Settings → Cost cap per change; resuming allows another cap's worth);
+- offers a **Lean** usage profile in Settings for Pro and other usage plans (3 fix rounds, 1 review round, a 12-task
+  limit, an $8 cap); pair it with the Economy cost profile;
 - shows cost, tokens, steps and time per phase in the Activity tab.
 
 **How tokens are counted.** New input (including what is written to the cache), input read from the cache, and output are

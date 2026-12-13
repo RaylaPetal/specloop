@@ -57,3 +57,18 @@ export async function diffBlock(cwd: string, base: string, limit = PROMPT_TEXT_M
   const stat = await git(cwd, ["diff", "--stat=200", ...args]);
   return `\n## Changed files\nThe diff is too long to include (${diff.length} characters). Read it in parts with \`git diff ${base}...HEAD -- <files>\`.\n\`\`\`\n${stat}\n\`\`\`\n`;
 }
+
+/**
+ * A follow-up review's diff: only what changed since the reviewer last asked for changes (`since`), whole while it
+ * fits, and the whole change's file list for orientation.
+ */
+export async function followUpDiffBlock(cwd: string, base: string, since: string, limit = PROMPT_TEXT_MAX): Promise<string> {
+  const excludes = ["--", ".", ...SPEC_DIFF_EXCLUDES];
+  const diff = await git(cwd, ["diff", `${since}..HEAD`, ...excludes]);
+  const whole = await git(cwd, ["diff", "--stat=200", `${base}...HEAD`, ...excludes]);
+  const recent =
+    diff.length <= limit
+      ? `<diff>\n${diff || "(no code changes)"}\n</diff>`
+      : `Too long to include (${diff.length} characters). Read it in parts with \`git diff ${since}..HEAD -- <files>\`.\n\`\`\`\n${await git(cwd, ["diff", "--stat=200", `${since}..HEAD`, ...excludes])}\n\`\`\``;
+  return `\n## What changed since your last review\nThe code changes since commit \`${since.slice(0, 12)}\` (OpenSpec documents left out); don't run it again.\n${recent}\n\n## The whole change, by file\n\`\`\`\n${whole}\n\`\`\`\n`;
+}

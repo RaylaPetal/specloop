@@ -5,7 +5,7 @@ import { sqliteTable, text, integer, real } from "drizzle-orm/sqlite-core";
 import { mkdirSync } from "node:fs";
 import { join } from "node:path";
 import { nanoid } from "nanoid";
-import { nextPhase, type AgentProfiles, type ChangeType, type CheckpointAnswer, type CheckpointKind, type AgentPhase, type CostEstimate, type Depth, type GateId, type GateMode, type Phase, type PipelineConfig, type PrState, type ProjectSetup, type TestCaseResult, type TestDispute, type TestLabel } from "@specloop/shared";
+import { nextPhase, type AgentProfiles, type ChangeType, type CheckpointAnswer, type CheckpointKind, type AgentPhase, type CostEstimate, type Depth, type GateId, type GateMode, type Phase, type PipelineConfig, type PrState, type ProjectSetup, type TestCaseResult, type TestDispute, type TestLabel, type RoundLimit } from "@specloop/shared";
 import { DATA_DIR } from "./paths.js";
 
 export const projects = sqliteTable("projects", {
@@ -99,6 +99,16 @@ export interface EngineState {
   iterationBase: number;
   /** The maintainer undid shipping: the delivery watcher leaves this change alone until it's shipped again. */
   autoShipOff: boolean;
+  /** Blocking issues of the reviewer's latest request for changes; the next review checks these first. */
+  reviewIssues: { file: string; description: string }[];
+  /** HEAD when the reviewer last asked for changes: a follow-up review reads only the diff since. "" when none. */
+  reviewedCommit: string;
+  /** Times the reviewer sent the change back since the last fresh review (see `maxReviewRounds`). */
+  autoReviewRounds: number;
+  /** The change stopped at its fix-round limit on this; "" otherwise. */
+  limitHit: "" | RoundLimit;
+  /** The maintainer finished the change at its review limit: the next Review step finishes without an agent. */
+  finishAsIs: boolean;
   /** Review round being worked on (the maintainer's diff comments are the feedback); 0 when none. */
   reviewRound: number;
   /** The base branch commit last merged in by a sync; the change's own diff starts there. "" when never synced. */
@@ -161,6 +171,11 @@ export const emptyState = (): EngineState => ({
   verifyOnly: false,
   iterationBase: 0,
   autoShipOff: false,
+  reviewIssues: [],
+  reviewedCommit: "",
+  autoReviewRounds: 0,
+  limitHit: "",
+  finishAsIs: false,
   reviewRound: 0,
   syncBase: "",
   testLabels: [],

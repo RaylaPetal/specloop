@@ -86,6 +86,13 @@ export type AgentConfig = z.infer<typeof AgentConfigSchema>;
 export const LoopConfigSchema = z.object({
   /** Max implement→verify→review rounds before handing to a human. */
   maxIterations: z.number().int().min(1).max(20).default(5),
+  /**
+   * Times the reviewer may send the change back on its own. Past that the change finishes with the reviewer's open
+   * issues left on the diff as comments, for the maintainer to send as a review round or let go.
+   */
+  maxReviewRounds: z.number().int().min(0).max(10).default(2),
+  /** Stop after the task list when it has more tasks than this, so a change too big for one run can be split. */
+  maxTasks: z.number().int().min(1).nullable().default(null),
   /** Times the full suite is run per verification; all must pass. */
   consistencyRuns: z.number().int().min(1).max(10).default(3),
   /** Config used for `implement` once a stall (same failure twice) is detected. */
@@ -112,7 +119,7 @@ export const PipelineConfigSchema = z.object({
 export type PipelineConfig = z.infer<typeof PipelineConfigSchema>;
 
 export function normalizePipeline<T extends PipelineConfig | null>(p: T): T {
-  return p && { ...p, phases: withExplore(p.phases) as PipelineConfig["phases"], loop: { ...p.loop, proposalGate: p.loop.proposalGate ?? true, maxCostUsd: p.loop.maxCostUsd ?? null } };
+  return p && { ...p, phases: withExplore(p.phases) as PipelineConfig["phases"], loop: { ...p.loop, proposalGate: p.loop.proposalGate ?? true, maxCostUsd: p.loop.maxCostUsd ?? null, maxReviewRounds: p.loop.maxReviewRounds ?? 2, maxTasks: p.loop.maxTasks ?? null } };
 }
 
 // ---------- Change types ----------
@@ -411,6 +418,8 @@ export const DEFAULT_PIPELINE: PipelineConfig = {
   },
   loop: {
     maxIterations: 5,
+    maxReviewRounds: 2,
+    maxTasks: null,
     consistencyRuns: 3,
     escalation: { agent: "codex", model: "", effort: "xhigh", maxTurns: null, budgetUsd: null },
     maxCostUsd: null,
@@ -780,7 +789,12 @@ export interface ChangeDetail {
   taskProgress: TaskProgress | null;
   /** Locked tests the implement agent disputed and that still failed, waiting for the maintainer's decision. */
   disputes: TestDispute[];
+  /** The change stopped at its fix-round limit, short of passing review or the tests; null otherwise. */
+  roundLimit: RoundLimit | null;
 }
+
+/** What a change ran out of fix rounds on: the reviewer still asked for changes, or the tests still failed. */
+export type RoundLimit = "review" | "tests";
 
 // ---------- Inbox ----------
 

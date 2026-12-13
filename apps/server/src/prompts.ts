@@ -70,6 +70,14 @@ interface Ctx {
   existing?: string[];
   /** The step continues the previous spec step's session, so it already knows its notes. */
   continued?: boolean;
+  /** The reviewer's latest request for changes (review only): the review is a follow-up of it. */
+  previousReview?: PreviousReview;
+}
+
+export interface PreviousReview {
+  issues: { file: string; description: string }[];
+  /** How many times the reviewer has sent the change back so far. */
+  round: number;
 }
 
 /** Steps whose notes are about the spec; each replaces the one before. */
@@ -377,6 +385,7 @@ ${
 }`;
 
     case "review":
+      if (ctx.previousReview?.issues.length) return followUpReviewPrompt(ctx, h, dir, ctx.previousReview);
       return `${h}${ctx.docs ?? ""}${notesBlock(ctx)}${ctx.diff ?? ""}
 ## Your job: review (read-only)
 Review the full change (\`git diff ${ctx.baseCommit}...HEAD\`) against the change's proposal, delta specs, design and tasks.
@@ -385,8 +394,33 @@ The locked acceptance tests already pass consistently. Check for:
 - spec scenarios or acceptance criteria that are not really satisfied, or satisfied only for the tested inputs;
 - tests that were weakened, skipped or special-cased in production code;
 - scope creep, dead code, security problems, broken conventions, missing error handling.
-Use \`request_changes\` only for blocking issues. Put nits under severity "minor". Do not modify any files.${gatesBlock(ctx.gates)}`;
+Use \`request_changes\` only for blocking issues. Put nits under severity "minor". Do not modify any files.
+
+This is the only full review the change gets: find every blocking issue now. Go through each requirement and scenario
+of the delta specs, and each changed file, before you answer; don't stop at the first problems you find. Later rounds
+only check that the issues you report were fixed and that the fixes broke nothing, so code you don't flag now is
+accepted as it is.${gatesBlock(ctx.gates)}`;
   }
+}
+
+/**
+ * A review after the reviewer asked for changes: check its own earlier issues and the code changed since, and leave
+ * the code it already accepted alone. A fresh full review each round finds new things every time and never settles.
+ */
+function followUpReviewPrompt(ctx: Ctx, h: string, dir: string, prev: PreviousReview): string {
+  return `${h}${ctx.diff ?? ""}
+## Your job: follow-up review, round ${prev.round + 1} (read-only)
+You reviewed this change before and asked for these blocking fixes:
+${prev.issues.map((i) => `- [${i.file}] ${i.description}`).join("\n")}
+
+The implement agent has worked on them since. The change's documents are in \`${dir}/\`; open them only if a question needs them.
+Your job is to check those fixes, not to review the change again:
+1. For each issue above, check whether it is fixed. One that isn't is still blocking: report it again.
+2. Check that the code changed since your last review didn't break something while fixing them. A problem that change
+   introduces is blocking.
+Nothing else is blocking. The rest of the change you already reviewed and accepted: something new you notice there,
+however serious it looks, goes under severity "minor", for the maintainer to judge.
+Approve once the issues above are fixed and the fixes broke nothing. Do not modify any files.${gatesBlock(ctx.gates)}`;
 }
 
 /** The spec run of a Quick change: every document the type needs, in one go. */
